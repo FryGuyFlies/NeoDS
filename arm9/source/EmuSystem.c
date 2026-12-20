@@ -175,6 +175,19 @@ static u32 findFileClusterRecursive(const DISC_INTERFACE* disc, u8* sec, u32 dir
     return 0;
 }
 
+#define ROM_CACHE_WAYS 32
+#define ROM_CACHE_WAY_SIZE (4 * KB)
+
+typedef struct {
+u8* data;
+s32 file;
+u32 start;
+u32 len;
+u32 age;
+} TRomCacheWay;
+
+static TRomCacheWay g_romCache[ROM_CACHE_WAYS];
+
 void systemMapFat32File(s32 fd, const char* szFileName)
 {
     unmapFat32Rom();
@@ -245,8 +258,18 @@ void systemMapFat32File(s32 fd, const char* szFileName)
     }
 
     u32 maxClusters = (fileSize + clusBytes - 1) / clusBytes;
+    u32 fatBufSecs = 1;
+    u8* activeFatBuf = sec;
+    if(g_romCache[0].data && ROM_CACHE_WAY_SIZE >= 512) {
+        fatBufSecs = ROM_CACHE_WAY_SIZE / 512;
+        activeFatBuf = g_romCache[0].data;
+        g_romCache[0].file = -1;
+        g_romCache[0].len = 0;
+    }
+
     u32 curClus = startClus;
-    u32 cachedFatSec = 0xFFFFFFFF;
+    u32 cachedFatStart = 0xFFFFFFFF;
+    u32 cachedFatEnd = 0;
     u32 count = 0;
     u32 extCount = 0;
     u32 prevClus = 0;
@@ -264,12 +287,13 @@ void systemMapFat32File(s32 fd, const char* szFileName)
         prevClus = curClus;
         count++;
         u32 fatSec = fatStartLba + ((curClus * 4) / 512);
-        u32 fatOff = (curClus * 4) % 512;
-        if(fatSec != cachedFatSec) {
-            if(!disc->readSectors(fatSec, 1, sec)) break;
-            cachedFatSec = fatSec;
+        if(fatSec < cachedFatStart || fatSec >= cachedFatEnd) {
+            if(!disc->readSectors(fatSec, fatBufSecs, activeFatBuf)) break;
+            cachedFatStart = fatSec;
+            cachedFatEnd = fatSec + fatBufSecs;
         }
-        curClus = readLe32(sec + fatOff) & 0x0FFFFFFF;
+        u32 fatOff = ((fatSec - cachedFatStart) * 512) + ((curClus * 4) % 512);
+        curClus = readLe32(activeFatBuf + fatOff) & 0x0FFFFFFF;
     }
 
     free(sec);
@@ -324,18 +348,6 @@ static int readMappedRomAligned(u32 alignedOffset, u8* pDst, u32 bytesToRead)
     return (int)totalRead;
 }
 
-#define ROM_CACHE_WAYS 32
-#define ROM_CACHE_WAY_SIZE (4 * KB)
-
-typedef struct {
-u8* data;
-s32 file;
-u32 start;
-u32 len;
-u32 age;
-} TRomCacheWay;
-
-static TRomCacheWay g_romCache[ROM_CACHE_WAYS];
 static u32 g_romCacheClock = 0;
 static u32 g_romFilePos = 0xffffffff;
 
