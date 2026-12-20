@@ -179,8 +179,8 @@ void guiSystemProcess()
 	u32 keyRepeat;
 	u32 keyDown;
 	u32 keyUp;
-	s32 touchX;
-	s32 touchY;
+	static s32 touchX = 0;
+	static s32 touchY = 0;
 	s32 i;
 
 	profilerPush(NEOPROFILE_GUI);
@@ -190,9 +190,11 @@ void guiSystemProcess()
 
 	//calculate input data
 	scanKeys();
-	touchRead(&touch);
-	touchX = touch.px / 8;
-	touchY = touch.py / 8;
+	if(keysHeld() & KEY_TOUCH) {
+		touchRead(&touch);
+		touchX = touch.px / 8;
+		touchY = touch.py / 8;
+	}
 
 	keyRepeat = keysDown();
 	keyDown = keysDown();
