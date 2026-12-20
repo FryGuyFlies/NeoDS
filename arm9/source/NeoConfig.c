@@ -1,4 +1,5 @@
 #include "Default.h"
+#include <nds/system.h>
 #include "guiConsole.h"
 #include "NeoVideo.h"
 #include "NeoConfig.h"

@@ -1,6 +1,7 @@
 #include "Default.h"
 #include <nds.h>
 #include <fat.h>
+#include <nds/arm9/dldi.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/dir.h>
@@ -9,6 +10,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <malloc.h>
+#include <string.h>
 
 #include "EmuSystem.h"
 #include "NeoSystem.h"
@@ -58,38 +60,406 @@ void* systemRealloc(void* p, u32 size)
 	return pRet;
 }
 
+
+static s32 g_mappedRomFd = -1;
+static s32 g_pendingMapFd = -1;
+static char g_pendingMapPath[256] = {0};
+static u32* g_romClusterLba = NULL;
+static u32 g_romClusterCount = 0;
+static u32 g_romClusterShift = 0;
+static u32 g_romClusterMask = 0;
+static u32 g_romMappedFileSize = 0;
+
+static inline u16 readLe16(const u8* p) { return (u16)p[0] | ((u16)p[1] << 8); }
+static inline u32 readLe32(const u8* p) { return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24); }
+
+static void unmapFat32Rom(void);
+void systemQueueFat32Map(s32 fd, const char* szFileName)
+{
+    unmapFat32Rom();
+    g_pendingMapFd = fd;
+    if(szFileName) {
+        snprintf(g_pendingMapPath, sizeof(g_pendingMapPath), "%s", szFileName);
+    } else {
+        g_pendingMapPath[0] = 0;
+    }
+}
+
+static void unmapFat32Rom(void)
+{
+    g_pendingMapFd = -1;
+    g_pendingMapPath[0] = 0;
+if(g_romClusterLba) {
+free(g_romClusterLba);
+g_romClusterLba = NULL;
+}
+g_mappedRomFd = -1;
+g_romClusterCount = 0;
+g_romMappedFileSize = 0;
+}
+
+static void writeDiagLog(const char* msg)
+{
+	int dfd = open("/neods_diag.txt", O_WRONLY | O_CREAT | O_APPEND);
+	if(dfd >= 0) {
+		write(dfd, msg, strlen(msg));
+		close(dfd);
+	}
+}
+
+static u32 findFileClusterRecursive(const DISC_INTERFACE* disc, u8* sec, u32 dirClus, u32 dataStartLba, u32 fatStartLba, u32 secPerClus, const char* targetName, u32 targetSize, int depth)
+{
+    if(depth > 6 || dirClus < 2 || dirClus >= 0x0FFFFFF8) return 0;
+    u32 cur = dirClus;
+    char lfnBuf[260];
+    memset(lfnBuf, 0, sizeof(lfnBuf));
+    while(cur >= 2 && cur < 0x0FFFFFF8) {
+        u32 dirLba = dataStartLba + (cur - 2) * secPerClus;
+        for(u32 s = 0; s < secPerClus; s++) {
+            if(!disc->readSectors(dirLba + s, 1, sec)) return 0;
+            for(u32 off = 0; off < 512; off += 32) {
+                const u8* ent = sec + off;
+                if(ent[0] == 0x00) return 0;
+                if(ent[0] == 0xE5) { memset(lfnBuf, 0, sizeof(lfnBuf)); continue; }
+                u8 attr = ent[11];
+                if(attr == 0x0F) {
+                    int ord = (ent[0] & 0x1F) - 1;
+                    if(ord >= 0 && ord < 20) {
+                        int idx = ord * 13;
+                        const int map[13] = {1,3,5,7,9,14,16,18,20,22,24,28,30};
+                        for(int k = 0; k < 13; k++) {
+                            u16 ch = readLe16(ent + map[k]);
+                            lfnBuf[idx + k] = (ch == 0 || ch == 0xFFFF) ? 0 : (char)(ch & 0x7F);
+                        }
+                    }
+                    continue;
+                }
+                if(!(attr & 0x08)) {
+                    u32 clus = ((u32)readLe16(ent + 20) << 16) | (u32)readLe16(ent + 26);
+                    if(attr & 0x10) {
+                        if(ent[0] != '.' && clus >= 2) {
+                            u8* subSec = (u8*)memalign(32, 512);
+                            if(subSec) {
+                                u32 hit = findFileClusterRecursive(disc, subSec, clus, dataStartLba, fatStartLba, secPerClus, targetName, targetSize, depth + 1);
+                                free(subSec);
+                                if(hit >= 2) return hit;
+                            }
+                        }
+                    } else {
+                        u32 entSize = readLe32(ent + 28);
+                        if(entSize == targetSize) {
+                            char sfn[16];
+                            int p = 0;
+                            for(int k = 0; k < 8 && ent[k] != ' '; k++) sfn[p++] = (char)ent[k];
+                            if(ent[8] != ' ') {
+                                sfn[p++] = '.';
+                                for(int k = 8; k < 11 && ent[k] != ' '; k++) sfn[p++] = (char)ent[k];
+                            }
+                            sfn[p] = 0;
+                            if((lfnBuf[0] && strcasecmp(lfnBuf, targetName) == 0) ||
+                               strcasecmp(sfn, targetName) == 0 ||
+                               (ent[8] == 'N' && ent[9] == 'E' && ent[10] == 'O')) {
+                                return clus;
+                            }
+                        }
+                    }
+                }
+                memset(lfnBuf, 0, sizeof(lfnBuf));
+            }
+        }
+        u32 fatSec = fatStartLba + ((cur * 4) / 512);
+        u32 fatOff = (cur * 4) % 512;
+        if(!disc->readSectors(fatSec, 1, sec)) break;
+        cur = readLe32(sec + fatOff) & 0x0FFFFFFF;
+    }
+    return 0;
+}
+
+void systemMapFat32File(s32 fd, const char* szFileName)
+{
+    unmapFat32Rom();
+    if(fd < 0 || !szFileName || !io_dldi_data) { writeDiagLog("FAT32 step=1_dldi_null\n"); return; }
+
+    const DISC_INTERFACE* disc = &io_dldi_data->ioInterface;
+    if(!disc || !disc->readSectors) { writeDiagLog("FAT32 step=2_no_readSectors\n"); return; }
+
+    u8* sec = (u8*)memalign(32, 512);
+    if(!sec) { writeDiagLog("FAT32 step=3_oom\n"); return; }
+
+    if(!disc->readSectors(0, 1, sec)) { writeDiagLog("FAT32 step=4_read0_fail\n"); free(sec); return; }
+    u32 vbrLba = 0;
+    if(!(sec[0] == 0xEB || sec[0] == 0xE9) || readLe16(sec + 11) != 512) {
+        for(int p = 0; p < 4; p++) {
+            u8 ptype = sec[446 + p * 16 + 4];
+            if(ptype == 0x0B || ptype == 0x0C || ptype == 0x0E || ptype == 0x06) {
+                vbrLba = readLe32(sec + 446 + p * 16 + 8);
+                break;
+            }
+        }
+        if(vbrLba == 0 || !disc->readSectors(vbrLba, 1, sec)) {
+            char b[96];
+            snprintf(b, sizeof(b), "FAT32 step=5_mbr_fail p0=0x%02X vbr=%u\n", sec[450], (unsigned)vbrLba);
+            writeDiagLog(b);
+            free(sec);
+            return;
+        }
+    }
+
+    u32 bytesPerSec = readLe16(sec + 11);
+    u32 secPerClus  = sec[13];
+    u32 rsvdSecs    = readLe16(sec + 14);
+    u32 numFats     = sec[16];
+    u32 fatSz32     = readLe32(sec + 36);
+    u32 rootClus    = readLe32(sec + 44);
+    if(bytesPerSec != 512 || secPerClus == 0 || (secPerClus & (secPerClus - 1)) != 0 || fatSz32 == 0) {
+        char b[128];
+        snprintf(b, sizeof(b), "FAT32 step=6_bpb_fail bps=%u spc=%u fat32=%u\n", (unsigned)bytesPerSec, (unsigned)secPerClus, (unsigned)fatSz32);
+        writeDiagLog(b);
+        free(sec);
+        return;
+    }
+
+    u32 fatStartLba  = vbrLba + rsvdSecs;
+    u32 dataStartLba = fatStartLba + numFats * fatSz32;
+    u32 clusBytes    = secPerClus * 512;
+    u32 clusShift    = 0;
+    while((1u << clusShift) < clusBytes) clusShift++;
+
+    struct stat st;
+    if(fstat(fd, &st) != 0 || st.st_size <= 0) { free(sec); return; }
+    u32 fileSize = (u32)st.st_size;
+
+    const char* base = strrchr(szFileName, '/');
+    base = base ? (base + 1) : szFileName;
+    if(strchr(base, ':')) base = strchr(base, ':') + 1;
+
+    u32 startClus = findFileClusterRecursive(disc, sec, rootClus, dataStartLba, fatStartLba, secPerClus, base, fileSize, 0);
+    if(startClus < 2 || startClus >= 0x0FFFFFF8) {
+        char b[160];
+        snprintf(b, sizeof(b), "FAT32 step=7_not_found sz=%u root=%u\n", (unsigned)fileSize, (unsigned)rootClus);
+        writeDiagLog(b);
+        free(sec);
+        return;
+    }
+
+    u32 maxClusters = (fileSize + clusBytes - 1) / clusBytes;
+    u32* table = (u32*)malloc(maxClusters * sizeof(u32));
+    if(!table) { free(sec); return; }
+
+    u32 curClus = startClus;
+    u32 cachedFatSec = 0xFFFFFFFF;
+    u32 count = 0;
+    while(curClus >= 2 && curClus < 0x0FFFFFF8 && count < maxClusters) {
+        table[count++] = dataStartLba + (curClus - 2) * secPerClus;
+        u32 fatSec = fatStartLba + ((curClus * 4) / 512);
+        u32 fatOff = (curClus * 4) % 512;
+        if(fatSec != cachedFatSec) {
+            if(!disc->readSectors(fatSec, 1, sec)) break;
+            cachedFatSec = fatSec;
+        }
+        curClus = readLe32(sec + fatOff) & 0x0FFFFFFF;
+    }
+
+    free(sec);
+    if(count == maxClusters) {
+        g_romClusterLba = table;
+        g_romClusterCount = count;
+        g_romClusterShift = clusShift;
+        g_romClusterMask = clusBytes - 1;
+        g_romMappedFileSize = fileSize;
+        g_mappedRomFd = fd;
+        systemWriteLine("FAT32 fast-map: %d clusters (%d KB/clus)", count, clusBytes / 1024);
+        char b[128];
+        snprintf(b, sizeof(b), "FAT32 LBA OK: clusters=%u clusKB=%u\n", (unsigned)count, (unsigned)(clusBytes / 1024));
+        writeDiagLog(b);
+    } else {
+        char b[160];
+        snprintf(b, sizeof(b), "FAT32 step=8_chain_mismatch count=%u max=%u lastClus=0x%08X spc=%u fat32=%u\n",
+            (unsigned)count, (unsigned)maxClusters, (unsigned)curClus, (unsigned)secPerClus, (unsigned)fatSz32);
+        writeDiagLog(b);
+        free(table);
+    }
+}
+
+static int readMappedRomAligned(u32 alignedOffset, u8* pDst, u32 bytesToRead)
+{
+if(!g_romClusterLba || alignedOffset >= g_romMappedFileSize) return -1;
+if(alignedOffset + bytesToRead > g_romMappedFileSize) {
+bytesToRead = g_romMappedFileSize - alignedOffset;
+}
+u32 totalRead = 0;
+const DISC_INTERFACE* disc = &io_dldi_data->ioInterface;
+while(bytesToRead > 0) {
+u32 clusIdx = alignedOffset >> g_romClusterShift;
+if(clusIdx >= g_romClusterCount) break;
+u32 offInClus = alignedOffset & g_romClusterMask;
+u32 availInClus = (g_romClusterMask + 1) - offInClus;
+u32 chunk = (bytesToRead < availInClus) ? bytesToRead : availInClus;
+u32 numSecs = (chunk + 511) >> 9;
+u32 lba = g_romClusterLba[clusIdx] + (offInClus >> 9);
+if(!disc->readSectors(lba, numSecs, pDst)) {
+return -1;
+}
+pDst += chunk;
+alignedOffset += chunk;
+bytesToRead -= chunk;
+totalRead += chunk;
+}
+return (int)totalRead;
+}
+
+#define ROM_CACHE_WAYS 32
+#define ROM_CACHE_WAY_SIZE (4 * KB)
+
+typedef struct {
+u8* data;
+s32 file;
+u32 start;
+u32 len;
+u32 age;
+} TRomCacheWay;
+
+static TRomCacheWay g_romCache[ROM_CACHE_WAYS];
+static u32 g_romCacheClock = 0;
+static u32 g_romFilePos = 0xffffffff;
+
+static inline void invalidateRomCache(void)
+{
+for(int i = 0; i < ROM_CACHE_WAYS; i++) {
+g_romCache[i].file = -1;
+g_romCache[i].start = 0xffffffff;
+g_romCache[i].len = 0;
+g_romCache[i].age = 0;
+}
+g_romFilePos = 0xffffffff;
+}
+
 s32 systemOpen(const char* szFileName, bool write)
 {
-	int mode = write ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY;
-	irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
-	int fd = open(szFileName, mode);
-	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
-	neoResetContext();
-	return fd;
+int mode = write ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY;
+irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
+int fd = open(szFileName, mode);
+irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+if(!write && fd >= 0) {
+invalidateRomCache();
+}
+neoResetContext();
+return fd;
 }
 
 void systemReadOffset(s32 file, void* pDst, u32 offset, u32 size)
 {
-	irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
-	lseek(file, offset, SEEK_SET);
-	read(file, pDst, size);
-	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
-	neoResetContext();
+if(size == 0) return;
+
+if(g_romCache[0].data && size <= ROM_CACHE_WAY_SIZE) {
+g_romCacheClock++;
+// 1. Check all 4 cache ways for a hit
+for(int i = 0; i < ROM_CACHE_WAYS; i++) {
+if(g_romCache[i].file == file &&
+   offset >= g_romCache[i].start &&
+   (offset + size) <= (g_romCache[i].start + g_romCache[i].len)) {
+g_romCache[i].age = g_romCacheClock;
+memcpy(pDst, &g_romCache[i].data[offset - g_romCache[i].start], size);
+return;
+}
+}
+
+// 2. Pick least-recently-used way
+int victim = 0;
+u32 oldestAge = g_romCache[0].age;
+for(int i = 1; i < ROM_CACHE_WAYS; i++) {
+if(g_romCache[i].file < 0) {
+victim = i;
+break;
+}
+if(g_romCache[i].age < oldestAge) {
+oldestAge = g_romCache[i].age;
+victim = i;
+}
+}
+
+const u32 alignedOffset = offset & ~511u;
+irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
+if(g_pendingMapFd >= 0 && file == g_pendingMapFd && g_frameCount >= 5) {
+    s32 mapFd = g_pendingMapFd;
+    g_pendingMapFd = -1;
+    {
+				char dbg[320];
+				snprintf(dbg, sizeof(dbg), "Lazy FAT32 map trigger at frame=%u path=%s\n",
+					(unsigned)g_frameCount, g_pendingMapPath);
+				writeDiagLog(dbg);
+			}
+			systemMapFat32File(mapFd, g_pendingMapPath);
+			if(g_mappedRomFd < 0) {
+				writeDiagLog("FAT32 LBA FAILED (g_mappedRomFd == -1)\n");
+			}
+}
+int n = -1;
+if(file == g_mappedRomFd && g_romClusterLba) {
+n = readMappedRomAligned(alignedOffset, g_romCache[victim].data, ROM_CACHE_WAY_SIZE);
+}
+if(n < 0) {
+if(g_romFilePos != alignedOffset) {
+lseek(file, alignedOffset, SEEK_SET);
+}
+n = read(file, g_romCache[victim].data, ROM_CACHE_WAY_SIZE);
+}
+irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+neoResetContext();
+
+if(n > 0) {
+g_romCache[victim].file = file;
+g_romCache[victim].start = alignedOffset;
+g_romCache[victim].len = (u32)n;
+g_romCache[victim].age = g_romCacheClock;
+g_romFilePos = alignedOffset + (u32)n;
+
+if(offset >= g_romCache[victim].start &&
+   (offset + size) <= (g_romCache[victim].start + g_romCache[victim].len)) {
+memcpy(pDst, &g_romCache[victim].data[offset - g_romCache[victim].start], size);
+return;
+}
+} else {
+g_romCache[victim].file = -1;
+g_romCache[victim].len = 0;
+g_romFilePos = 0xffffffff;
+}
+}
+
+// Fallback for large initial loads (> 16KB)
+irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
+if(g_romFilePos != offset) {
+lseek(file, offset, SEEK_SET);
+}
+int n = read(file, pDst, size);
+irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+if(n > 0) {
+g_romFilePos = offset + (u32)n;
+} else {
+g_romFilePos = 0xffffffff;
+}
+neoResetContext();
 }
 
 void systemRead(s32 file, void* pDst, u32 size)
 {
 	irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
-	read(file, pDst, size);
+	int n = read(file, pDst, size);
 	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+	if(file >= 0) {
+		g_romFilePos = (n > 0 && g_romFilePos != 0xffffffff) ? (g_romFilePos + (u32)n) : 0xffffffff;
+	}
 	neoResetContext();
 }
 
 void systemSeek(s32 file, s32 offset, bool relative)
 {
 	irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
-	lseek(file, offset, relative ? SEEK_CUR : SEEK_SET);
+	off_t pos = lseek(file, offset, relative ? SEEK_CUR : SEEK_SET);
 	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+	if(file >= 0) {
+		g_romFilePos = (pos >= 0) ? (u32)pos : 0xffffffff;
+	}
 	neoResetContext();
 }
 
@@ -101,15 +471,18 @@ void systemWrite(s32 file, const void* pSrc, u32 size)
 		if(sizeToWrite > 512) sizeToWrite = 512;
 		write(file, pSrc, sizeToWrite);
 		size -= sizeToWrite;
-		pSrc += sizeToWrite;
+		pSrc = (const u8*)pSrc + sizeToWrite;
 	}
 	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
-	//write(file, pSrc, size);
 	neoResetContext();
 }
 
 void systemClose(s32 file)
 {
+	if(file >= 0) {
+		if(file == g_mappedRomFd) unmapFat32Rom();
+		invalidateRomCache();
+	}
 	irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
 	close(file);
 	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
@@ -158,7 +531,23 @@ bool systemInit()
 		return false;
 	}
 
-	linearHeapInit(&g_ramHeap, g_mainRam, sizeof(g_mainRam));
+	if(isDSiMode()) {
+		void* pDsiRam = memalign(32, 10 * MB);
+		if(pDsiRam) {
+			linearHeapInit(&g_ramHeap, pDsiRam, 10 * MB);
+		} else {
+			linearHeapInit(&g_ramHeap, g_mainRam, sizeof(g_mainRam));
+		}
+	} else {
+		linearHeapInit(&g_ramHeap, g_mainRam, sizeof(g_mainRam));
+	}
+	for(int i = 0; i < ROM_CACHE_WAYS; i++) {
+		g_romCache[i].data = (u8*)memalign(32, ROM_CACHE_WAY_SIZE);
+		g_romCache[i].file = -1;
+		g_romCache[i].start = 0xffffffff;
+		g_romCache[i].len = 0;
+		g_romCache[i].age = 0;
+	}
 
 	return true;
 }

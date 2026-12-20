@@ -53,6 +53,8 @@ u32 systemGetRamFree();
 void systemRamReset();
 
 s32 systemOpen(const char* szFileName, bool write);
+void systemMapFat32File(s32 fd, const char* szFileName);
+void systemQueueFat32Map(s32 fd, const char* szFileName);
 void systemRead(s32 file, void* pDst, u32 size);
 void systemReadOffset(s32 file, void* pDst, u32 offset, u32 size);
 void systemWrite(s32 file, const void* pSrc, u32 size);

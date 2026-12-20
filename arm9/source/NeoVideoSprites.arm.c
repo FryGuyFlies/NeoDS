@@ -6,6 +6,7 @@
 #include <nds/arm9/cache.h>
 #include "EmuSystem.h"
 #include "NeoSystem.h"
+#include "NeoAudioStream.h"
 #include "NeoVideo.h"
 #include "NeoMemory.h"
 
@@ -66,6 +67,7 @@ static u8* g_spriteCache2Ram;
 static TSpriteCacheEntry g_spriteCache[SPRITE_CACHE_COUNT] DTCM_BSS;
 static TSpriteCacheEntry* g_spriteCache2;
 static u32 g_spriteCache2Count;
+static bool g_spriteCache2InMainRam = false;
 static u32 g_cacheIndex DTCM_BSS;
 static u32 g_cache2Index DTCM_BSS;
 static u8* g_spriteReadBuffer; //read cache2 entries into here
@@ -180,23 +182,41 @@ void neoSpriteInit()
 	neoSystemLoadRegion(NEOROM_SPRITEUSAGE, g_spriteUsed, SPRITE_NUMBER / 8);
 
 	const u32 slot2Free = systemGetSlot2Free();
+	const u32 ramFree = systemGetRamFree();
 	u32 cache2Size = 0;
+	g_spriteCache2InMainRam = false;
 
-	if(slot2Free >= 20*MB) {
+	if(slot2Free >= 28*MB) {
+		cache2Size = 24*MB;
+	} else if(slot2Free >= 20*MB) {
 		cache2Size = 16*MB;
 	} else if(slot2Free >= 10*MB) {
 		cache2Size = 8*MB;
 	} else if(slot2Free >= 5*MB) {
 		cache2Size = 4*MB;
+	} else if(ramFree >= 9*MB) {
+		cache2Size = 8*MB;
+		g_spriteCache2InMainRam = true;
+	} else if(ramFree >= 5*MB) {
+		cache2Size = 4*MB;
+		g_spriteCache2InMainRam = true;
+	} else if(ramFree >= 320*KB) {
+		cache2Size = (ramFree - 512*KB) & ~(SPRITE_CACHE2_ENTRY_SIZE - 1);
+		g_spriteCache2InMainRam = true;
 	}
 
 	if(cache2Size > 0) {
-		//set up secondary cache
-		systemSlot2Unlock();
 		g_spriteCache2Count = cache2Size / SPRITE_CACHE2_ENTRY_SIZE;
-		g_spriteCache2Ram = systemSlot2Alloc(g_spriteCache2Count * SPRITE_CACHE2_ENTRY_SIZE);
-		g_spriteCache2 = (TSpriteCacheEntry*)systemSlot2Alloc(sizeof(TSpriteCacheEntry) * g_spriteCache2Count);
-		g_spriteTable2 = systemSlot2Alloc(SPRITE_TABLE2_SIZE * sizeof(u16));
+		if(g_spriteCache2InMainRam) {
+			g_spriteCache2Ram = systemRamAlloc(g_spriteCache2Count * SPRITE_CACHE2_ENTRY_SIZE);
+			g_spriteCache2 = (TSpriteCacheEntry*)systemRamAlloc(sizeof(TSpriteCacheEntry) * g_spriteCache2Count);
+			g_spriteTable2 = (u16*)systemRamAlloc(SPRITE_TABLE2_SIZE * sizeof(u16));
+		} else {
+			systemSlot2Unlock();
+			g_spriteCache2Ram = systemSlot2Alloc(g_spriteCache2Count * SPRITE_CACHE2_ENTRY_SIZE);
+			g_spriteCache2 = (TSpriteCacheEntry*)systemSlot2Alloc(sizeof(TSpriteCacheEntry) * g_spriteCache2Count);
+			g_spriteTable2 = systemSlot2Alloc(SPRITE_TABLE2_SIZE * sizeof(u16));
+		}
 
 		for(i = 0; i < SPRITE_TABLE2_SIZE; i++) {
 			g_spriteTable2[i] = CACHE_ENTRY_NULL;
@@ -207,9 +227,11 @@ void neoSpriteInit()
 			pEntry->index = CACHE_ENTRY_NULL;
 		}
 		g_cache2Index = 0;
-		g_spriteReadBuffer = systemRamAlloc(SPRITE_CACHE2_ENTRY_SIZE);
-		systemWriteLine("Sprite cache2 size: %d", cache2Size);
-		systemSlot2Lock();
+		g_spriteReadBuffer = memUncached(systemRamAlloc(SPRITE_CACHE2_ENTRY_SIZE));
+		systemWriteLine("Sprite cache2 (%s): %d", g_spriteCache2InMainRam ? "RAM" : "Slot2", cache2Size);
+		if(!g_spriteCache2InMainRam) {
+			systemSlot2Lock();
+		}
 	} else {
 		g_spriteCache2Count = 0;
 		g_spriteTable2 = 0;
@@ -281,6 +303,7 @@ void neoDrawSprites()
 {
 	TSpriteDisplayList* const restrict pDisplayList = g_spriteList;
 	u32 lastCache2EntryIndex = -1;
+	const u8* lastCache2Ptr = NULL;
 	u32 zoomControl;
 	s32 zoomY = 0;
 	s32 fxXPos = 0;
@@ -429,19 +452,27 @@ void neoDrawSprites()
 						(actualIndex & (SPRITES_PER_ENTRY2 - 1)) >> SPRITES_PER_ENTRY_SHIFT;
 					u32 cache2Index;
 
-					if(lastCache2EntryIndex == cache2EntryIndex) {
-						DMA_SRC(3) = (u32)g_spriteReadBuffer + cache2Offset * SPRITE_CACHE_ENTRY_SIZE;
+					if(lastCache2EntryIndex == cache2EntryIndex && lastCache2Ptr != NULL) {
+						DMA_SRC(3) = (u32)lastCache2Ptr + cache2Offset * SPRITE_CACHE_ENTRY_SIZE;
 						DMA_DEST(3) = (u32)pLoadDst;
 						DMA_CR(3) = DMA_COPY_WORDS | (SPRITE_CACHE_ENTRY_SIZE >> 2);
+						while(DMA_CR(3) & DMA_BUSY) continue;
 					} else {
-						//g_spriteTable2 is in slot2...unlock first
-						systemSlot2Unlock();
+						if(!g_spriteCache2InMainRam) systemSlot2Unlock();
 						cache2Index = g_spriteTable2[cache2EntryIndex];
 						if(cache2Index == CACHE_ENTRY_NULL) {
-							g_cache2Index++;
-							if(g_cache2Index >= g_spriteCache2Count) {
-								g_cache2Index = 0;
-							}
+							// Second-chance CLOCK eviction: preserve sprite blocks used in the last 4 frames
+							u32 scan = 0;
+							do {
+								g_cache2Index++;
+								if(g_cache2Index >= g_spriteCache2Count) {
+									g_cache2Index = 0;
+								}
+								if((u16)(g_frameCount - g_spriteCache2[g_cache2Index].frame) > 4) {
+									break;
+								}
+								scan++;
+							} while(scan < g_spriteCache2Count);
 							cache2Index = g_cache2Index;
 
 							ASSERT(cache2Index < g_spriteCache2Count);
@@ -451,17 +482,16 @@ void neoDrawSprites()
 									oldCache2EntryIndex, SPRITE_TABLE2_SIZE);
 								g_spriteTable2[oldCache2EntryIndex] = CACHE_ENTRY_NULL;
 							}
-							//mark new sprite as in cache
 							ASSERT(cache2EntryIndex < SPRITE_TABLE2_SIZE);
 							g_spriteTable2[cache2EntryIndex] = cache2Index;
 							g_spriteCache2[cache2Index].index = cache2EntryIndex;
+							g_spriteCache2[cache2Index].frame = g_frameCount;
 
-							//lock slot2 before dldi
-							systemSlot2Lock();
-							//load into ram
-							neoSystemLoadSprite2(memUncached(g_spriteReadBuffer), cache2EntryIndex);
-							//dma a copy into secondary cache in slot2
-							systemSlot2Unlock();
+							if(!g_spriteCache2InMainRam) systemSlot2Lock();
+							neoAudioStreamProcess();
+							neoSystemLoadSprite2(g_spriteReadBuffer, cache2EntryIndex);
+							neoAudioStreamProcess();
+							if(!g_spriteCache2InMainRam) systemSlot2Unlock();
 							DMA_SRC(3) = (u32)g_spriteReadBuffer;
 							DMA_DEST(3) = (u32)SPRITE_CACHE2_MEM(cache2Index);
 							DMA_CR(3) = DMA_COPY_WORDS | (SPRITE_CACHE2_ENTRY_SIZE >> 2);
@@ -469,21 +499,21 @@ void neoDrawSprites()
 							dummy = DMA_CR(3);
 							(void)dummy;
 							while(DMA_SRC(3) & DMA_BUSY) continue;
-							//and lock slot2 again
-							systemSlot2Lock();
-							//dma a copy into load buffer
+							if(!g_spriteCache2InMainRam) systemSlot2Lock();
 							DMA_SRC(3) = (u32)g_spriteReadBuffer + cache2Offset * SPRITE_CACHE_ENTRY_SIZE;
 							DMA_DEST(3) = (u32)pLoadDst;
 							DMA_CR(3) = DMA_COPY_WORDS | (SPRITE_CACHE_ENTRY_SIZE >> 2);
+							while(DMA_CR(3) & DMA_BUSY) continue;
 							lastCache2EntryIndex = cache2EntryIndex;
+							lastCache2Ptr = g_spriteReadBuffer;
 						} else {
-							//dma from secondary cache into load buffer
+							g_spriteCache2[cache2Index].frame = g_frameCount;
 							DMA_SRC(3) = (u32)SPRITE_CACHE2_MEM(cache2Index) + cache2Offset * SPRITE_CACHE_ENTRY_SIZE;
 							DMA_DEST(3) = (u32)pLoadDst;
 							DMA_CR(3) = DMA_COPY_WORDS | (SPRITE_CACHE_ENTRY_SIZE >> 2);
 							while(DMA_SRC(3) & DMA_BUSY) continue;
-							//and lock slot2 again
-							systemSlot2Lock();
+							lastCache2EntryIndex = cache2EntryIndex;
+							lastCache2Ptr = SPRITE_CACHE2_MEM(cache2Index);
 						}
 					}
 				} else {

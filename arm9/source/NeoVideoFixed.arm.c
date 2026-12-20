@@ -32,6 +32,7 @@ static u8 g_tileUsed[TILE_NUMBER / 8] ALIGN(32);
 static u8 g_tileLoadBuffer[TILE_MAX_LOAD * TILE_CACHE_ENTRY_SIZE] ALIGN(32);
 static void* g_tileLoadAddr[TILE_MAX_LOAD] ALIGN(32);
 static u32 g_tileLoadIndex = 0;
+static u8* g_fixedRomRam = NULL;
 
 void neoFixedInit()
 {
@@ -73,6 +74,17 @@ void neoFixedInit()
 
 	memset(g_tileUsed, 0, TILE_NUMBER / 8);
 	neoSystemLoadRegion(NEOROM_TILEUSAGE, g_tileUsed, TILE_NUMBER / 8);
+
+	g_fixedRomRam = NULL;
+	const u32 fixedRomSize = neoSystemRegionSize(NEOROM_FIXEDDATA);
+	const u32 spriteReserve = isDSiMode() ? (4 * MB) : (640 * KB);
+	if(fixedRomSize > 0 && fixedRomSize != 0xffffffff && systemGetRamFree() >= fixedRomSize + spriteReserve) {
+		g_fixedRomRam = systemRamAlloc(fixedRomSize);
+		if(g_fixedRomRam) {
+			neoSystemLoadRegion(NEOROM_FIXEDDATA, g_fixedRomRam, fixedRomSize);
+			DC_FlushRange(g_fixedRomRam, fixedRomSize);
+		}
+	}
 
 	switch(g_header.fixedBankType) {
 	case 0: systemWriteLine("FIXED bank type 0"); break;
@@ -165,7 +177,7 @@ void neoDrawFixed()
 				if(cacheIndex == CACHE_ENTRY_NULL && tilesUsed < TILE_CACHE_SIZE &&
 				g_tileLoadIndex < TILE_MAX_LOAD) {
 					//tile is not in cache, must be loaded
-					void* pLoadAddr = memUncached(&g_tileLoadBuffer[g_tileLoadIndex * TILE_CACHE_ENTRY_SIZE]);
+					void* pLoadAddr = &g_tileLoadBuffer[g_tileLoadIndex * TILE_CACHE_ENTRY_SIZE];
 					//don't unload tiles that were used this frame
 					do {
 						g_cacheIndex++;
@@ -182,8 +194,12 @@ void neoDrawFixed()
 						//mark new tile as in cache
 						g_tileTable[cacheEntryIndex] = cacheIndex;
 						g_tileCache[cacheIndex].index = cacheEntryIndex;
-						//load tile into vram
-						neoSystemLoadTile(pLoadAddr, cacheEntryIndex);
+						//load tile from RAM cache if resident, else SD
+						if(g_fixedRomRam) {
+							memcpy(pLoadAddr, g_fixedRomRam + cacheEntryIndex * TILE_CACHE_ENTRY_SIZE, TILE_CACHE_ENTRY_SIZE);
+						} else {
+							neoSystemLoadTile(pLoadAddr, cacheEntryIndex);
+						}
 						g_tileLoadAddr[g_tileLoadIndex] =
 							(u8*)TILE_CACHE_VRAM + cacheIndex * TILE_CACHE_ENTRY_SIZE;
 						g_tileLoadIndex++;
@@ -215,12 +231,12 @@ void neoLoadTiles()
 	const u8* restrict pSrc = g_tileLoadBuffer;
 	u32 i;
 
-	//dma new tiles into video memory
-	for(i = 0; i < g_tileLoadIndex; i++) {
-		DC_FlushRange(pSrc, SPRITE_CACHE_ENTRY_SIZE);
-		dmaCopyWords(3, pSrc, g_tileLoadAddr[i], TILE_CACHE_ENTRY_SIZE);
-		DC_FlushRange(g_tileLoadAddr[i], SPRITE_CACHE_ENTRY_SIZE);
-		pSrc += TILE_CACHE_ENTRY_SIZE;
+	if(g_tileLoadIndex > 0) {
+		DC_FlushRange(pSrc, g_tileLoadIndex * TILE_CACHE_ENTRY_SIZE);
+		for(i = 0; i < g_tileLoadIndex; i++) {
+			dmaCopyWords(3, pSrc, g_tileLoadAddr[i], TILE_CACHE_ENTRY_SIZE);
+			pSrc += TILE_CACHE_ENTRY_SIZE;
+		}
 	}
 
 	// dma tilemap buffer

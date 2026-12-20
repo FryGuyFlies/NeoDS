@@ -73,6 +73,7 @@ void neoSystemIPCSync()
 void neoSystemReadRom(u8* pDst, u32 offset, u32 size)
 {
 	profilerPush(NEOPROFILE_ROMREAD);
+	profilerRecordRomRead(size);
 	systemReadOffset(g_rom, pDst, offset, size);
 	profilerPop();
 }
@@ -291,6 +292,7 @@ bool neoSystemOpen(const char* szFileName)
 	g_romSize = systemFileSize(rom) - NEO_HEADER_SIZE;
 	g_header = header;
 	g_rom = rom;
+	systemQueueFat32Map(g_rom, szFileName);
 
 	linearHeapReset(&g_vramHHeap);
 	linearHeapClear(&g_vramHHeap);
@@ -361,6 +363,7 @@ bool neoSystemOpen(const char* szFileName)
 		//this is the value that needs to be set to bypass Z80 check
 		NEOIPC->audioResult = 1;
 	}
+	profilerInit();
 	cpuReset();
 
 	neoLoadConfig(szFileName);
@@ -375,6 +378,7 @@ bool neoSystemOpen(const char* szFileName)
 void neoSystemClose()
 {
 	if(g_rom >= 0) {
+		profilerClose();
 		systemClose(g_rom);
 		neoResetContext();
 		g_rom = -1;
@@ -603,7 +607,9 @@ static void neoSystemDoFrame()
 
 	g_neo->ctrl4Reg = 0xff80;
 
+	extern volatile u32 g_currentFps;
 	neoSystemDoKeys(keys);
+	profilerEndFrame(g_neo->frameCount, g_currentFps);
 }
 
 void neoSystemExecute()

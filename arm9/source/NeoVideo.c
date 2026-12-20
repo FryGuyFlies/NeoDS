@@ -309,7 +309,9 @@ void neoVideoDrawFrame()
 
 	//DC_FlushRange(&g_neo->pNitroPalette[g_neo->paletteBank], 32*256);
 
+	profilerPush(NEOPROFILE_GUI);
 	guiSystemRender();
+	profilerPop();
 	
 	neoUpdatePalette();
 

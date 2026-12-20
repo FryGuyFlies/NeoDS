@@ -1,3 +1,4 @@
+.section .itcm, "ax", %progbits
 #define NEO_IN_ASM
 #include "NeoSystemAsm.h"
 

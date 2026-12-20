@@ -60,8 +60,8 @@ s16 g_jediTable[49 * 16 * 2] ALIGN(32);
 
 //this needs to fit in 8 bit index
 //in addition, need 1 index for invalid, 1 for prev, and 1 for next
-#define ADPCM_ENTRY_SHIFT 10
-#define ADPCM_CACHE_COUNT 250
+#define ADPCM_ENTRY_SHIFT 12
+#define ADPCM_CACHE_COUNT 96
 #define ADPCM_ROM_SIZE (16*MB)
 #define ADPCM_ENTRY_SIZE (1 << ADPCM_ENTRY_SHIFT)
 #define ADPCM_ENTRY_COUNT (ADPCM_ROM_SIZE / ADPCM_ENTRY_SIZE)
@@ -90,7 +90,9 @@ static u16 g_adpcmTable[ADPCM_ENTRY_COUNT] ALIGN(32);
 #endif
 
 #define ADPCM_CACHE_MAX (ADPCM_CACHE_COUNT + 2)
-static u8 g_adpcmCache[ADPCM_CACHE_COUNT * ADPCM_ENTRY_SIZE] ALIGN(32);
+static u8* g_adpcmCache;
+volatile u32 g_diagAdpcmSkips = 0;
+volatile u32 g_diagAdpcmMisses = 0;
 static TADPCMCacheEntry g_adpcmEntry[ADPCM_CACHE_MAX] ALIGN(32);
 
 #define LRU_HEAD ADPCM_CACHE_COUNT
@@ -124,6 +126,7 @@ void neoAudioStreamInit()
 		}
 	}
 
+	g_adpcmCache = (u8*)systemRamAlloc(ADPCM_CACHE_COUNT * ADPCM_ENTRY_SIZE);
 	neoSystemLoadRegion(NEOROM_AUDODATA, g_adpcmCache, ADPCM_CACHE_COUNT * ADPCM_ENTRY_SIZE);
 	for(i = 0; i < ADPCM_ENTRY_COUNT; i++) {
 		g_adpcmTable[i] = ADPCM_INVALID_ENTRY;
@@ -161,8 +164,8 @@ void neoAudioStreamReset()
 	}
 	DC_FlushAll();
 
-	g_audioFrame = 0;
-	g_buffer = 0;
+	g_audioFrame = NEOIPC->audioStreamCount;
+	g_buffer = (g_audioFrame % NEO_ADPCMA_BUFFER_SLOTS) * NEO_ADPCMA_STREAM_SIZE;
 }
 
 /*void neoAudioAdpcmaDecode(u16* restrict pDst, const u8* restrict pSrc,
@@ -238,6 +241,7 @@ static void* neoAudioStream(const u32 addr, s32* length)
 		g_adpcmTable[entryIndex] = entry;
 		g_adpcmEntry[entry].index = entryIndex;
 		//read data into cache
+		g_diagAdpcmMisses++;
 		neoSystemReadRegion(NEOROM_AUDODATA,
 			&g_adpcmCache[entry << ADPCM_ENTRY_SHIFT], //dst
 			entryIndex * ADPCM_ENTRY_SIZE, //rom offset
@@ -590,7 +594,7 @@ static s32 neoAudioProcessChannel(u32 ch, s32 adpcmQueuePos7, s32 adpcmQueuePos9
 		const TNeoAdpcmControl* restrict pControl = &NEOIPC->adpcmControl[ch][commandIndex];
 		if(pControl->audioFrame != g_audioFrame) {
 			//this command will wait for the next frame (we're behind in this case)
-			ASSERTMSG((u16)(g_audioFrame + 1) == pControl->audioFrame,
+			ASSERTMSG((u16)(pControl->audioFrame - g_audioFrame) <= NEO_ADPCMA_BUFFER_SLOTS,
 				"index: %d, frame: %d / %d, cmd: %d / %d",
 				commandIndex,
 				g_audioFrame, pControl->audioFrame,
@@ -678,25 +682,27 @@ void neoAudioStreamProcess()
 		profilerPush(NEOPROFILE_AUDIO);
 
 		//gracefully handle skips
-		while((u16)(g_audioFrame + 1) != (u16)arm7StreamCount) {
+		while((s16)(arm7StreamCount - g_audioFrame) >= NEO_ADPCMA_BUFFER_SLOTS) {
 			for(ch = 0; ch < 7; ch++) {
 				adpcmQueuePos9[ch] =
 					neoAudioSkipCommands(ch, adpcmQueuePos7[ch], adpcmQueuePos9[ch]);
 			}
-			if(g_buffer == 0) g_buffer = NEO_ADPCMA_STREAM_SIZE;
-			else g_buffer = 0;
+			g_buffer += NEO_ADPCMA_STREAM_SIZE;
+			if(g_buffer >= NEO_ADPCMA_BUFFER_SIZE) g_buffer = 0;
 			g_audioFrame++;
+			g_diagAdpcmSkips++;
 			systemWriteLine("adpcma skip (%d/%d)", arm7StreamCount);
 		}
-		//process channels
-		for(ch = 0; ch < 7; ch++) {
-			adpcmQueuePos9[ch] =
-				neoAudioProcessChannel(ch, adpcmQueuePos7[ch], adpcmQueuePos9[ch]);
+		//catch up all queued audio frames into the 8-slot ring buffer without dropping music samples
+		while(g_audioFrame != arm7StreamCount) {
+			for(ch = 0; ch < 7; ch++) {
+				adpcmQueuePos9[ch] =
+					neoAudioProcessChannel(ch, adpcmQueuePos7[ch], adpcmQueuePos9[ch]);
+			}
+			g_buffer += NEO_ADPCMA_STREAM_SIZE;
+			if(g_buffer >= NEO_ADPCMA_BUFFER_SIZE) g_buffer = 0;
+			g_audioFrame++;
 		}
-		//advance frame
-		if(g_buffer == 0) g_buffer = NEO_ADPCMA_STREAM_SIZE;
-		else g_buffer = 0;
-		g_audioFrame++;
 
 		//update arm9 position
 		for(ch = 0; ch < 7; ch++) {
