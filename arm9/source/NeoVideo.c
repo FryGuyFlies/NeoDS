@@ -277,11 +277,12 @@ void neoVideoDrawFrame()
 
 	g_frameCount++;
 
-	while(g_framePending > 0) {
-		//never got around to finishing last frame...do it now
-		//neoVideoFinishFrame();
-		//swiWaitForVBlank();
-		swiIntrWait(0, IRQ_VBLANK);
+	if(g_framePending > 0) {
+		profilerPush(NEOPROFILE_AUDIOWAIT);
+		while(g_framePending > 0) {
+			swiIntrWait(0, IRQ_VBLANK);
+		}
+		profilerPop();
 	}
 
 	if(g_videoBounds.minX != pTarget->minX || g_videoBounds.maxX != pTarget->maxX ||
@@ -325,5 +326,12 @@ void neoVideoDrawFrame()
 	neoDrawFixed();
 	profilerPop();
 
-	g_framePending = 1;
+	irqDisable(IRQ_VCOUNT | IRQ_VBLANK);
+	if(VCOUNT >= 190 && VCOUNT <= 255) {
+		GFX_FLUSH = 0;
+		g_framePending = 2;
+	} else {
+		g_framePending = 1;
+	}
+	irqEnable(IRQ_VCOUNT | IRQ_VBLANK);
 }
