@@ -217,8 +217,12 @@ bool neoSystemInit()
 		if (!pent)
 			break;
 
-		const char* szExt = strchr(pent->d_name, '.');
-		if(strcasecmp(".NEO", szExt)) {
+		if(pent->d_name[0] == '.') {
+			continue;
+		}
+
+		const char* szExt = strrchr(pent->d_name, '.');
+		if(!szExt || strcasecmp(".NEO", szExt)) {
 			continue;
 		}
 
