@@ -22,6 +22,8 @@ GUIOBJHANDLER_IMPLEMENT(GUIEVENT_RENDER)
 	guiRenderString(bounds.x0 + 2, bounds.y0, this->parent.parent.szText);
 	if(this->checked) {
 		guiRenderChar(bounds.x0, bounds.y0, GUICHAR_CHECK);
+	} else {
+		guiRenderChar(bounds.x0, bounds.y0, ' ');
 	}
 	GUIOBJHANDLER_HANDLE();
 }
