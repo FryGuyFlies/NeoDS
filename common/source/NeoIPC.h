@@ -106,6 +106,8 @@ typedef struct _TNeoIPC {
 	u8 audioResult;
 	u8 audioCommandPending;
 	u8 misc; //used for random debugging things
+	u32 arm9Command;
+	u32 arm7Command;
 } TNeoIPC;
 
 //regular IPC occurs at 0x027FF000, ld script reserves 4*KB,

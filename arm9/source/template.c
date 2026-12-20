@@ -49,16 +49,12 @@ int main(void)
 	neoClearContext();
 	DC_FlushAll();
 	
+	neoIPCInit();
+
 	memset((void*)NEOIPC, 0, sizeof(TNeoIPC));
-	//NEOIPC->arm7Ready = 0;
-	//NEOIPC->arm9Ready = 0;
 	NEOIPC->audioCommand = 0;
 	NEOIPC->audioResult = 0;
-	//NEOIPC->audioEnabled = 1;
 	NEOIPC->globalAudioEnabled = 0;
-	//NEOIPC->pZ80DaaTable = Z80DaaTable;
-
-	neoIPCInit();
 
 	guiSystemInit();
 

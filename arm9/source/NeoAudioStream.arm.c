@@ -150,8 +150,8 @@ void neoAudioStreamReset()
 {
 	u32 i;
 	for(i = 0; i < 7; i++)  {
-		NEOIPC->pAdpcmBuffer[i] = memUncached(g_adpcmaBuffer[i]);
-		NEOIPC->adpcmControl[i] = memUncached(g_adpcmControl[i]);
+		NEOIPC->pAdpcmBuffer[i] = g_adpcmaBuffer[i];
+		NEOIPC->adpcmControl[i] = g_adpcmControl[i];
 		NEOIPC->adpcmQueuePos7[i] = 0;
 		NEOIPC->adpcmQueuePos9[i] = 0;
 		NEOIPC->adpcmaFinished[i] = 0;
@@ -549,7 +549,7 @@ static s32 neoAudioSkipCommands(u32 ch, s32 adpcmQueuePos7, s32 adpcmQueuePos9)
 #endif
 
 	for(i = 0; i < commandCount; i++) {
-		const TNeoAdpcmControl* restrict pControl = &NEOIPC->adpcmControl[ch][commandIndex];
+		const TNeoAdpcmControl* restrict pControl = &((const TNeoAdpcmControl*)memUncached(NEOIPC->adpcmControl[ch]))[commandIndex];
 		if(pControl->audioFrame != g_audioFrame) {
 			systemWriteLine("process break");
 			break;
@@ -587,7 +587,7 @@ static s32 neoAudioProcessChannel(u32 ch, s32 adpcmQueuePos7, s32 adpcmQueuePos9
 #endif*/
 
 	for(i = 0; i < commandCount; i++) {
-		const TNeoAdpcmControl* restrict pControl = &NEOIPC->adpcmControl[ch][commandIndex];
+		const TNeoAdpcmControl* restrict pControl = &((const TNeoAdpcmControl*)memUncached(NEOIPC->adpcmControl[ch]))[commandIndex];
 		if(pControl->audioFrame != g_audioFrame) {
 			//this command will wait for the next frame (we're behind in this case)
 			ASSERTMSG((u16)(g_audioFrame + 1) == pControl->audioFrame,
@@ -663,6 +663,8 @@ void neoAudioStreamProcess()
 	if(!NEOIPC->globalAudioEnabled) {
 		return;
 	}
+	DC_FlushRange((void*)NEOIPC_ADDR, sizeof(TNeoIPC));
+	DC_InvalidateRange((void*)NEOIPC_ADDR, sizeof(TNeoIPC));
 
 	for(ch = 0; ch < 7; ch++) {
 		adpcmQueuePos7[ch] = NEOIPC->adpcmQueuePos7[ch];
@@ -702,6 +704,7 @@ void neoAudioStreamProcess()
 		for(ch = 0; ch < 7; ch++) {
 			NEOIPC->adpcmQueuePos9[ch] = adpcmQueuePos9[ch];
 		}
+		DC_FlushRange((void*)NEOIPC_ADDR, sizeof(TNeoIPC));
 
 		profilerPop();
 	}
