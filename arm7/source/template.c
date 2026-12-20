@@ -27,9 +27,12 @@ void vblank_handler(void)
     inputGetAndSend();
 }
 
+void vcount_handler(void)
+{
+}
+
 int main(int argc, char *argv[])
 {
-	neoIPCInit();
 	//Reset the clock if needed
 	rtcReset();
 
@@ -50,11 +53,15 @@ int main(int argc, char *argv[])
     irqInit();
     irqSet(IRQ_VBLANK, vblank_handler);
 	SetYtrigger(0);
+	REG_DISPSTAT |= DISP_YTRIGGER_IRQ;
+	irqSet(IRQ_VCOUNT, vcount_handler);
 	irqSet(IRQ_TIMER3, neoAudioEventHandler);
 
     fifoInit();
 
     installSystemFIFO(); // Sleep mode, storage, firmware...
+
+    neoIPCInit();
 
     // This sets a callback that is called when the power button in a DSi
     // console is pressed. It has no effect in a DS.
@@ -64,23 +71,12 @@ int main(int argc, char *argv[])
     // regularly. The interrupt simply adds one second every time, it doesn't
     // read the date. Reading the RTC is very slow, so it's a bad idea to do it
     // frequently.
-    initClockIRQTimer(3);
+    initClockIRQTimer(2);
 
-    irqEnable(IRQ_VBLANK);
+    irqEnable(IRQ_VBLANK | IRQ_VCOUNT | IRQ_TIMER3);
     REG_IME = 1;
 
     neoIPCWaitCommand(NEOARM7_RESET);
-
-    while (!exit_loop)
-    {
-        const uint16_t key_mask = KEY_SELECT | KEY_START | KEY_L | KEY_R;
-        uint16_t keys_pressed = ~REG_KEYINPUT;
-
-        if ((keys_pressed & key_mask) == key_mask)
-            exit_loop = true;
-
-        swiWaitForVBlank();
-    }
 
     neoSystem7Init();
 	neoIPCAckCommand();

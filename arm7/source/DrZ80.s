@@ -107,8 +107,9 @@ DrZ80Ver: .long 0x0001
 .else
 .macro rebasepc
 	stmfd sp!,{r3,r12}
+	ldr r12,[cpucontext,#z80_rebasePC]		;@ r0=new pc - external function sets z80pc_base and returns new z80pc in r0
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_rebasePC]		;@ r0=new pc - external function sets z80pc_base and returns new z80pc in r0
+	bx r12
 	ldmfd sp!,{r3,r12}
 	mov z80pc,r0
 .endm
@@ -122,8 +123,9 @@ DrZ80Ver: .long 0x0001
 .else
 .macro rebasesp
 	stmfd sp!,{r3,r12}
+	ldr r12,[cpucontext,#z80_rebaseSP]		;@ external function must rebase sp
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_rebaseSP]		;@ external function must rebase sp
+	bx r12
 	ldmfd sp!,{r3,r12}
 	mov z80sp,r0
 .endm
@@ -406,8 +408,9 @@ DrZ80Ver: .long 0x0001
 
 .macro opIN
 	stmfd sp!,{r3,r12}
+	ldr r12,[cpucontext,#z80_in]				;@ r0=port - data returned in r0
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_in]				;@ r0=port - data returned in r0
+	bx r12
 	ldmfd sp!,{r3,r12}
 .endm
 
@@ -474,8 +477,9 @@ DrZ80Ver: .long 0x0001
 
 .macro opOUT
 	stmfd sp!,{r3,r12}
+	ldr r12,[cpucontext,#z80_out]			;@ r0=port r1=data
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_out]			;@ r0=port r1=data
+	bx r12
 	ldmfd sp!,{r3,r12}
 .endm
 
@@ -522,12 +526,14 @@ DrZ80Ver: .long 0x0001
 .macro opRESmemHL bit
 	mov r0,z80hl, lsr #16
 	stmfd sp!,{r3,r12}
+	ldr r12,[cpucontext,#z80_read8]			;@ r0 = addr - data returned in r0
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_read8]			;@ r0 = addr - data returned in r0
+	bx r12
 	bic r0,r0,#1<<\bit
 	mov r1,z80hl, lsr #16
+	ldr r12,[cpucontext,#z80_write8]			;@ r0=data r1=addr
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_write8]			;@ r0=data r1=addr
+	bx r12
 	ldmfd sp!,{r3,r12}
 	fetch 15
 .endm
@@ -536,12 +542,14 @@ DrZ80Ver: .long 0x0001
 .macro opRESmem bit
 	stmfd sp!,{r3,r12}
 	stmfd sp!,{r0}							;@ save addr as well
+	ldr r12,[cpucontext,#z80_read8] 			;@ r0=addr - data returned in r0
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_read8] 			;@ r0=addr - data returned in r0
+	bx r12
 	bic r0,r0,#1<<\bit
 	ldmfd sp!,{r1}							;@ restore addr into r1
+	ldr r12,[cpucontext,#z80_write8]			;@ r0=data r1=addr
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_write8]			;@ r0=data r1=addr
+	bx r12
 	ldmfd sp!,{r3,r12}
 	fetch 23
 .endm
@@ -796,12 +804,14 @@ DrZ80Ver: .long 0x0001
 .macro opSETmemHL bit
 	mov r0,z80hl, lsr #16
 	stmfd sp!,{r3,r12}
+	ldr r12,[cpucontext,#z80_read8]			;@ r0 = addr - data returned in r0
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_read8]			;@ r0 = addr - data returned in r0
+	bx r12
 	orr r0,r0,#1<<\bit
 	mov r1,z80hl, lsr #16
+	ldr r12,[cpucontext,#z80_write8]			;@ r0=data r1=addr
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_write8]			;@ r0=data r1=addr
+	bx r12
 	ldmfd sp!,{r3,r12}
 	fetch 15
 .endm
@@ -810,12 +820,14 @@ DrZ80Ver: .long 0x0001
 .macro opSETmem bit
 	stmfd sp!,{r3,r12}
 	stmfd sp!,{r0}	;@ save addr as well
+	ldr r12,[cpucontext,#z80_read8]			;@ r0=addr - data returned in r0
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_read8]			;@ r0=addr - data returned in r0
+	bx r12
 	orr r0,r0,#1<<\bit
 	ldmfd sp!,{r1}	;@ restore addr into r1
+	ldr r12,[cpucontext,#z80_write8]			;@ r0=data r1=addr
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_write8]			;@ r0=data r1=addr
+	bx r12
 	ldmfd sp!,{r3,r12}
 	fetch 23
 .endm
@@ -1123,7 +1135,8 @@ MAIN_opcodes_POINTER2: .word MAIN_opcodes
 z80_execute_end:
 	;@ save registers in CPU context
 	stmia cpucontext,{z80pc-z80sp}			;@ save Z80 registers
-	ldmia sp!,{r4-r12,pc}					;@ restore registers from stack and return to C code
+	ldmia sp!,{r4-r12,lr}					;@ restore registers from stack
+	bx lr								;@ return to Thumb C code (ARMv4T)
 
 .if INTERRUPT_MODE
 Interrupt_local: .word Interrupt
@@ -1287,12 +1300,14 @@ DoInterrupt_mode2:
 
 	;@ read new pc from vector address
 	stmfd sp!,{r3,r12}
+	ldr r12,[cpucontext,#z80_read16]
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_read16]
+	bx r12
 
 	;@ rebase new pc
+	ldr r12,[cpucontext,#z80_rebasePC] ;@ r0=new pc - external function sets z80pc_base and returns new z80pc in r0
 	mov lr,pc
-	ldr pc,[cpucontext,#z80_rebasePC] ;@ r0=new pc - external function sets z80pc_base and returns new z80pc in r0
+	bx r12
 	ldmfd sp!,{r3,r12}
 	mov z80pc,r0	
 
@@ -1303,7 +1318,7 @@ DoInterrupt_end:
 	ldmeqfd sp!,{pc}
 	stmfd sp!,{r3,r12}
 	mov lr,pc
-	mov pc,r0    ;@ call callback function
+	bx r0    ;@ call callback function
 	ldmfd sp!,{r3,r12}
 	ldmfd sp!,{pc} ;@ return
 

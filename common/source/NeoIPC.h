@@ -5,7 +5,11 @@
 
 #define NEO_COMMAND_QUEUE_SIZE 32
 
+#ifdef ARM9
+#define NEOIPC_ADDR 0x02FFF400
+#else
 #define NEOIPC_ADDR 0x027FF400
+#endif
 
 //#define NEOIPC_Z80DAATABLE NEOIPC_ADDR
 #define NEOIPC_AUDIOPROGRAM0 (NEOIPC_ADDR)
@@ -106,6 +110,8 @@ typedef struct _TNeoIPC {
 	u8 audioResult;
 	u8 audioCommandPending;
 	u8 misc; //used for random debugging things
+	u32 arm9Command;
+	u32 arm7Command;
 } TNeoIPC;
 
 //regular IPC occurs at 0x027FF000, ld script reserves 4*KB,
