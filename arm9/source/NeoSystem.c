@@ -1,5 +1,4 @@
 #include "Default.h"
-#include <nds/arm9/cache.h>
 #include <nds/interrupts.h>
 #include <nds/arm9/input.h>
 #include <fat.h>
@@ -557,8 +556,6 @@ static void neoSystemDoFrame()
 
 	profilerPush(NEOPROFILE_CPU);
 
-	DC_FlushRange((void*)NEOIPC_ADDR, sizeof(TNeoIPC));
-	DC_InvalidateRange((void*)NEOIPC_ADDR, sizeof(TNeoIPC));
 	g_neo->scanline = 0;
 	cpuExecute(CPU_CLOCKS_PER_SCANLINE);
 

@@ -1,5 +1,4 @@
 #include "Default.h"
-#include <nds/arm9/cache.h>
 #include "EmuSystem.h"
 #include "NeoSystem.h"
 #include "NeoProfiler.h"
@@ -107,7 +106,7 @@ void neoWriteAudioCommand8(u32 a, u8 d)
 		if(!(a & 0x01)) {
 			NEOIPC->audioCommand = d;
 			NEOIPC->audioCommandPending = 1;
-			DC_FlushRange((void*)NEOIPC_ADDR, sizeof(TNeoIPC));
+			//systemWriteLine("Audio command8: %02X", d);
 			neoForceZ80Nmi();
 		} else {
 			systemWriteLine("Ignored audio command8: %02X", d);
@@ -121,7 +120,7 @@ void neoWriteAudioCommand16(u32 a, u16 d)
 		if(!(a & 0x01)) {
 			NEOIPC->audioCommand = (d >> 8);
 			NEOIPC->audioCommandPending = 1;
-			DC_FlushRange((void*)NEOIPC_ADDR, sizeof(TNeoIPC));
+			//systemWriteLine("Audio command16: %04X", d);
 			neoForceZ80Nmi();
 		} else {
 			systemWriteLine("Ignored audio command16: %04X", d);

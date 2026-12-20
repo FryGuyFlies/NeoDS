@@ -8,25 +8,14 @@
 
 #ifdef ARM9
 
-#include <nds/arm9/cache.h>
 #include "EmuSystem.h"
 #include "NeoSystem.h"
 
 STATIC_ASSERT(sizeof(TNeoIPC) <= 2048);
 
-static inline void neoIPCSyncCache()
-{
-DC_FlushRange((void*)NEOIPC_ADDR, sizeof(TNeoIPC));
-DC_InvalidateRange((void*)NEOIPC_ADDR, sizeof(TNeoIPC));
-}
-
 #else
 
 #include "NeoSystem7.h"
-
-static inline void neoIPCSyncCache()
-{
-}
 
 #endif
 
@@ -62,14 +51,11 @@ u32 neoIPCSendCommandAsync(TNeoIPCCommand command)
 const u32 packed = NEOIPC_PACK_COMMAND(command, 0);
 
 #ifdef ARM9
-neoIPCSyncCache();
 while(NEOIPC->arm9Command != 0) {
 neoIPCDelay();
-neoIPCSyncCache();
 }
 NEOIPC->arm9Command = packed;
 NEOIPC->arm9FifoSent++;
-neoIPCSyncCache();
 IPC_SendSync(command);
 return NEOIPC->arm9FifoSent;
 #else
@@ -92,7 +78,6 @@ neoIPCWaitCommandDone(message);
 bool neoIPCCheckCommandDone(u32 message)
 {
 #ifdef ARM9
-neoIPCSyncCache();
 const u32 processed = NEOIPC->arm7FifoProcessed;
 #else
 const u32 processed = NEOIPC->arm9FifoProcessed;
@@ -118,7 +103,6 @@ u32 neoIPCRecvCommand()
 ASSERT(g_ipcState == IPCSTATE_IDLE);
 
 #ifdef ARM9
-neoIPCSyncCache();
 u32 command = NEOIPC->arm7Command;
 #else
 u32 command = NEOIPC->arm9Command;
@@ -164,7 +148,6 @@ ASSERT(g_ipcState == IPCSTATE_RECVD);
 #ifdef ARM9
 NEOIPC->arm7Command = 0;
 NEOIPC->arm9FifoProcessed++;
-neoIPCSyncCache();
 #else
 NEOIPC->arm9Command = 0;
 NEOIPC->arm7FifoProcessed++;

@@ -183,7 +183,7 @@ void neoSystem7Execute()
 			neoSystem7ProcessCommands();
 			neoYM2610Process();
 		}
-		swiIntrWait(1, IRQ_VBLANK);
+		swiIntrWait(1, IRQ_VCOUNT);
 		neoAudioUpdate();
 		//neoYM2610StreamProcess();
 		NEOIPC->arm7Alive++;
