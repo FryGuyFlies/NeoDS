@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "Default.h"
 #include "guiBase.h"
 #include "guiRender.h"
@@ -98,4 +99,22 @@ void guiConsoleLogf(const char* szFormat, ...)
 	va_start(v, szFormat);
 	guiConsoleLogfv(szFormat, v);
 	va_end(v);
+}
+
+void guiConsoleSavePanic()
+{
+	FILE* f = fopen("fat:/NeoDS_panic.txt", "wb");
+	if(!f) f = fopen("NeoDS_panic.txt", "wb");
+	if(!f) return;
+	s32 line = g_line;
+	s32 y;
+	for(y = 0; y < LOG_HEIGHT; y++) {
+		const char* s = &g_log[line * LOG_WIDTH];
+		if(s[0]) {
+			fprintf(f, "%.*s\n", LOG_WIDTH - 1, s);
+		}
+		line++;
+		if(line >= LOG_HEIGHT) line -= LOG_HEIGHT;
+	}
+	fclose(f);
 }

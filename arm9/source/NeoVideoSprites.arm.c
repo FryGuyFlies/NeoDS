@@ -1,3 +1,4 @@
+#include <malloc.h>
 #include "Default.h"
 #include <nds/system.h>
 #include <nds/arm9/background.h>
@@ -82,6 +83,16 @@ static u8 g_spriteLoadBuffer[SPRITE_MAX_LOAD * SPRITE_CACHE_ENTRY_SIZE] ALIGN(51
 static TSpriteTransferEntry g_spriteTransfer[SPRITE_MAX_LOAD] ALIGN(32);
 static u32 g_spriteTransferIndex ALIGN(32);
 u32 g_spriteCount;
+volatile u32 g_diagMaxPolys = 0;
+volatile u32 g_diagMinPolys = 9999;
+volatile u32 g_diagDroppedSprites = 0;
+volatile u32 g_diagLastSwQuads = 0;
+volatile u32 g_diagLastSdMisses = 0;
+volatile u32 g_diagLastL1Misses = 0;
+volatile u32 g_diagLastDropped = 0;
+volatile u32 g_diagLastXferCount = 0;
+volatile u16 g_diagSprVcStart = 0;
+volatile u16 g_diagSprVcEnd = 0;
 
 static TSpriteDisplayList* g_spriteList;
 
@@ -315,8 +326,14 @@ void neoDrawSprites()
 	u32 fullmode = 0; //named by gngeo
 	u8* pLoadDst = g_spriteLoadBuffer;
 	u32 spritesUsed = 0;
+	u32 swQuads = 0;
+	u32 sdMisses = 0;
+	u32 l1Misses = 0;
+	u32 droppedThisFrame = 0;
+	u32 bgTransfers = 0;
 	u32 i;
 
+	g_diagSprVcStart = VCOUNT;
 	g_spriteTransferIndex = 0;
 
 	//prep dma
@@ -366,7 +383,7 @@ void neoDrawSprites()
 			}
 		}
 
-		if(fxXPos + fxWidth >= 0x200) {
+		if(fxXPos >= 0x180) {
 			fxXPos -= 0x200;
 		}
 		
@@ -381,6 +398,7 @@ void neoDrawSprites()
 		s32 fxTileYPos = fxYPos;
 		s32 fxHeightToDraw;
 		bool matrixDirty = false;
+		s32 relY = 0;
 		s32 y = 0;
 
 		pDisplayList->m[0] = (fxWidth << (12 - SCALE_SHIFT)); //scale x
@@ -410,13 +428,11 @@ void neoDrawSprites()
 
 			if(fxTileYPos + fxHeight < g_videoBounds.minY || fxTileYPos > g_videoBounds.maxY) {
 				//tile not on screen
-				matrixDirty = true;
 				goto skipTile;
 			}
 			const u32 actualIndex = getSpriteIndex(tileControl);
 			if(!(g_spriteUsed[actualIndex >> 3] & (1 << (actualIndex & 7)))) {
 				//tile is blank
-				matrixDirty = true;
 				goto skipTile;
 			}
 
@@ -424,15 +440,27 @@ void neoDrawSprites()
 			u32 cache1Index = (u32)g_spriteTable[cacheEntryIndex];
 			ASSERT(cacheEntryIndex < SPRITE_TABLE_SIZE);
 
-			if(cache1Index == CACHE_ENTRY_NULL && spritesUsed < SPRITE_CACHE_COUNT &&
-			g_spriteTransferIndex < SPRITE_MAX_LOAD) {
-				//sprite is not in cache, must be loaded
-				TSpriteTransferEntry* pTransfer = &g_spriteTransfer[g_spriteTransferIndex++];
-
-				//don't unload sprites that were used this frame
+			if(cache1Index == CACHE_ENTRY_NULL) l1Misses++;
+			const bool canTransfer = (i >= 64)
+				? (g_spriteTransferIndex < SPRITE_MAX_LOAD)
+				: (bgTransfers < (SPRITE_MAX_LOAD - 16) && g_spriteTransferIndex < SPRITE_MAX_LOAD);
+			if(cache1Index == CACHE_ENTRY_NULL && spritesUsed < SPRITE_CACHE_COUNT && canTransfer) {
+				// Fast 4-step bounded scan: avoid current frame & prefer entries > 1 frame old
+				u32 evictScan = 0;
 				do {
 					g_cacheIndex = (g_cacheIndex + 1) & (SPRITE_CACHE_COUNT - 1);
-				} while(g_spriteCache[g_cacheIndex].frame == g_frameCount);
+					evictScan++;
+				} while((g_spriteCache[g_cacheIndex].frame == g_frameCount ||
+				        (evictScan < 4 && (u16)(g_frameCount - g_spriteCache[g_cacheIndex].frame) <= 1)) &&
+				        evictScan < SPRITE_CACHE_COUNT);
+				if(g_spriteCache[g_cacheIndex].frame == g_frameCount) {
+					g_diagDroppedSprites++;
+					droppedThisFrame++;
+					matrixDirty = true;
+					goto skipTile;
+				}
+				if(i < 64) bgTransfers++;
+				TSpriteTransferEntry* pTransfer = &g_spriteTransfer[g_spriteTransferIndex++];
 				cache1Index = g_cacheIndex;
 
 				//evict old sprite from cache1
@@ -460,7 +488,20 @@ void neoDrawSprites()
 					} else {
 						if(!g_spriteCache2InMainRam) systemSlot2Unlock();
 						cache2Index = g_spriteTable2[cache2EntryIndex];
+						if(cache2Index == CACHE_ENTRY_NULL && sdMisses >= 8) {
+							// Defer excess SD reads to next frame to keep 60 FPS locked; undo cache1 reservation
+							if(!g_spriteCache2InMainRam) systemSlot2Lock();
+							g_spriteTable[cacheEntryIndex] = CACHE_ENTRY_NULL;
+							g_spriteCache[cache1Index].index = CACHE_ENTRY_NULL;
+							g_spriteTransferIndex--;
+							if(i < 64) bgTransfers--;
+							g_diagDroppedSprites++;
+							droppedThisFrame++;
+							matrixDirty = true;
+							goto skipTile;
+						}
 						if(cache2Index == CACHE_ENTRY_NULL) {
+							sdMisses++;
 							// Second-chance CLOCK eviction: preserve sprite blocks used in the last 4 frames
 							u32 scan = 0;
 							do {
@@ -530,6 +571,8 @@ void neoDrawSprites()
 
 			if(cache1Index == CACHE_ENTRY_NULL) {
 				//failed to load
+				g_diagDroppedSprites++;
+				droppedThisFrame++;
 				matrixDirty = true;
 				goto skipTile;
 			}
@@ -546,6 +589,7 @@ void neoDrawSprites()
 				packetCount = 0;
 				//prep matrix
 				pDisplayList->m[10] = fxTileYPos; //trans y
+				relY = 0;
 				matrixDirty = false;
 			}
 
@@ -557,11 +601,20 @@ void neoDrawSprites()
 			const u32 vramIndex =
 				(cache1Index << SPRITES_PER_ENTRY_SHIFT) +
 				(actualIndex & (SPRITES_PER_ENTRY - 1));
-			drawSpriteTile(&pDisplayList->packet[packetCount], vramIndex, tileControl);
+			TSpritePacket* const pPkt = &pDisplayList->packet[packetCount];
+			const s32 y0 = relY << (16 + SCALE_SHIFT);
+			const s32 y1 = (relY + 1) << (16 + SCALE_SHIFT);
+			pPkt->vertex0 = y0;
+			pPkt->vertex1 = y1;
+			pPkt->vertex2 = (1 << SCALE_SHIFT) | y1;
+			pPkt->vertex3 = (1 << SCALE_SHIFT) | y0;
+			drawSpriteTile(pPkt, vramIndex, tileControl);
 			packetCount++;
+			swQuads++;
 skipTile:
 			fxTileYPos += fxHeight;
 			fxHeightToDraw -= fxHeight;
+			relY++;
 			y++;
 
 			if(fullmode == 0 && (y == 0x10 || y == 0x20)) {
@@ -583,15 +636,26 @@ skipTile:
 	//wait for final dma to end
 	while(DMA_SRC(3) & DMA_BUSY) continue;
 	while(GFX_BUSY) continue;
+	g_diagSprVcEnd = VCOUNT;
+	g_diagLastSwQuads = swQuads;
+	g_diagLastSdMisses = sdMisses;
+	g_diagLastL1Misses = l1Misses;
+	g_diagLastDropped = droppedThisFrame;
+	g_diagLastXferCount = g_spriteTransferIndex;
 	g_spriteCount = GFX_POLYGON_RAM_USAGE;
+	if(g_spriteCount > g_diagMaxPolys) g_diagMaxPolys = g_spriteCount;
+	if(g_spriteCount < g_diagMinPolys) g_diagMinPolys = g_spriteCount;
 }
 
 void neoLoadSprites()
 {
+	if(g_spriteTransferIndex == 0) return;
 	const u8* restrict pSrc = g_spriteLoadBuffer;
 	const TSpriteTransferEntry* restrict pTransfer = g_spriteTransfer;
 	volatile u32 dummy;
 	s32 i;
+
+	DC_FlushRange(g_spriteLoadBuffer, g_spriteTransferIndex * SPRITE_CACHE_ENTRY_SIZE);
 
 	//allocate texture memory to cpu
 	u32 banks = vramSetPrimaryBanks(VRAM_A_LCD, VRAM_B_LCD, VRAM_C_LCD, VRAM_D_LCD);

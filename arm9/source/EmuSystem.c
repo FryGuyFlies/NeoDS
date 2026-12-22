@@ -649,6 +649,7 @@ void systemPanic_d(const char* szFile, u32 line, const char* szMessage, ...)
 	va_end(v);
 
 	guiConsoleDump();
+	guiConsoleSavePanic();
 
 	REG_IME = 0;
 	while(1) continue;

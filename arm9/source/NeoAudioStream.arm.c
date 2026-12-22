@@ -593,19 +593,26 @@ static s32 neoAudioProcessChannel(u32 ch, s32 adpcmQueuePos7, s32 adpcmQueuePos9
 	for(i = 0; i < commandCount; i++) {
 		const TNeoAdpcmControl* restrict pControl = &NEOIPC->adpcmControl[ch][commandIndex];
 		if(pControl->audioFrame != g_audioFrame) {
-			//this command will wait for the next frame (we're behind in this case)
-			ASSERTMSG((u16)(pControl->audioFrame - g_audioFrame) <= NEO_ADPCMA_BUFFER_SLOTS,
-				"index: %d, frame: %d / %d, cmd: %d / %d",
-				commandIndex,
-				g_audioFrame, pControl->audioFrame,
-				i, commandCount);
-			break;
+			const u16 ahead = (u16)(pControl->audioFrame - g_audioFrame);
+			const u16 behind = (u16)(g_audioFrame - pControl->audioFrame);
+			if(behind <= 2) {
+				// Slightly late command from previous frame: process now instead of panicking
+			} else {
+				//this command will wait for the next frame (we're behind in this case)
+				ASSERTMSG(ahead <= NEO_ADPCMA_BUFFER_SLOTS,
+					"index: %d, frame: %d / %d, cmd: %d / %d",
+					commandIndex,
+					g_audioFrame, pControl->audioFrame,
+					i, commandCount);
+				break;
+			}
 		}
+		const u32 cmdTime = (pControl->audioFrame != g_audioFrame) ? 0 : pControl->timeStamp;
 		//process up until command
 		//currently process 2 samples per iteration, hence the divide by 2
-		u32 transferSize = (pControl->timeStamp - lastCommand) / 2;
+		u32 transferSize = (cmdTime > lastCommand) ? ((cmdTime - lastCommand) / 2) : 0;
 		//we process from the last command until the current command
-		lastCommand = pControl->timeStamp;
+		if(cmdTime > lastCommand) lastCommand = cmdTime;
 
 		if(transferSize > 0) {
 			//ASSERT(sizeToTransfer >= transferSize);

@@ -1,3 +1,6 @@
+#include <fcntl.h>
+#include <unistd.h>
+#include <stdio.h>
 #include "Default.h"
 #include <nds/arm9/videoGL.h>
 #include <nds/interrupts.h>
@@ -91,7 +94,39 @@ TNeoVideoSize neoVideoGetSize()
 //	return g_neo->pPalette[((a >> 1) & 0x0fff) + g_neo->paletteBank];
 //}
 
-static void vblankIntr()
+static volatile u32 s_vblankOverruns = 0;
+
+typedef struct __attribute__((packed)) {
+	u32 frame;
+	u16 hwPolys;
+	u16 swQuads;
+	u16 vcStart;
+	u16 sprVcEnd;
+	u16 drawVcEnd;
+	u16 vbStartVc;
+	u16 vbEndVc;
+	u16 flushMode;
+	u16 dropped;
+	u16 l1Misses;
+	u16 sdMisses;
+	u16 vbOverruns;
+	u16 sramProtect;
+	u16 dispCtrl;
+} TTelEntry;
+
+typedef struct __attribute__((packed)) {
+	u64 magic;
+	volatile u32 writeIdx;
+	u32 capacity;
+	TTelEntry entries[64];
+} TTelRing;
+
+__attribute__((used)) volatile TTelRing g_telRing = { 0x4D454C45544F454EULL, 0, 64 };
+static volatile u16 s_lastVbStartVc = 0;
+static volatile u16 s_lastVbEndVc = 0;
+
+
+void vblankIntr()
 {
 	//thanks to kvance from gbadev.org for scaling code
 	/*static const u16 jitter2[] = {
@@ -114,10 +149,15 @@ static void vblankIntr()
 	void* saveR7 = g_neo;
 	neoResetContext(); //reload global register variable
 
+	if(g_framePending == 1) {
+		s_vblankOverruns++;
+	}
 	if(g_framePending == 2) {
+		s_lastVbStartVc = VCOUNT;
 		neoLoadSprites();
 		neoLoadPalette();
 		neoLoadTiles();
+		s_lastVbEndVc = VCOUNT;
 		
 		g_framePending = 0;
 		g_frames++;
@@ -158,7 +198,7 @@ static void vcountIntr()
 	void* saveR7 = g_neo;
 	neoResetContext(); //reload global register variable
 
-	if(g_framePending == 1 && VCOUNT < 192) {
+	if(g_framePending == 1) {
 		GFX_FLUSH = 0;
 		g_framePending = 2;
 	}
@@ -217,7 +257,7 @@ bool neoVideoInit()
 	neoSpriteInit();
 	neoPaletteInit();
 
-	SetYtrigger(190); //trigger 2 lines before vsync
+	SetYtrigger(FRAME_VCOUNT_CUTOFF); //trigger 2 lines before vsync
 	irqSet(IRQ_VBLANK, vblankIntr);
 	irqSet(IRQ_VCOUNT, vcountIntr);
 	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
@@ -266,6 +306,7 @@ void neoVideoExit()
 }*/
 
 extern void guiConsoleDump();
+
 
 void neoVideoDrawFrame()
 {
@@ -326,12 +367,40 @@ void neoVideoDrawFrame()
 	neoDrawFixed();
 	profilerPop();
 
+	const u16 endVc = VCOUNT;
+	u8 flushMode = 0;
 	irqDisable(IRQ_VCOUNT | IRQ_VBLANK);
-	if(VCOUNT >= 190 && VCOUNT <= 255) {
+	if(VCOUNT >= FRAME_VCOUNT_CUTOFF) {
 		GFX_FLUSH = 0;
 		g_framePending = 2;
+		flushMode = 2;
 	} else {
 		g_framePending = 1;
+		flushMode = 1;
 	}
 	irqEnable(IRQ_VCOUNT | IRQ_VBLANK);
+
+	{
+		extern u32 g_spriteCount;
+		extern volatile u32 g_diagLastSwQuads, g_diagLastSdMisses, g_diagLastL1Misses, g_diagLastDropped;
+		extern volatile u16 g_diagSprVcStart, g_diagSprVcEnd;
+		const u32 slot = g_telRing.writeIdx & 63u;
+		volatile TTelEntry* e = &g_telRing.entries[slot];
+		e->frame       = g_frameCount;
+		e->hwPolys     = (u16)g_spriteCount;
+		e->swQuads     = (u16)g_diagLastSwQuads;
+		e->vcStart     = g_diagSprVcStart;
+		e->sprVcEnd    = g_diagSprVcEnd;
+		e->drawVcEnd   = endVc;
+		e->vbStartVc   = s_lastVbStartVc;
+		e->vbEndVc     = s_lastVbEndVc;
+		e->flushMode   = (u16)flushMode;
+		e->dropped     = (u16)g_diagLastDropped;
+		e->l1Misses    = (u16)g_diagLastL1Misses;
+		e->sdMisses    = (u16)g_diagLastSdMisses;
+		e->vbOverruns  = (u16)s_vblankOverruns;
+		e->sramProtect = (u16)g_neo->sramProtectCount;
+		e->dispCtrl    = (u16)g_neo->displayControl;
+		g_telRing.writeIdx++;
+	}
 }

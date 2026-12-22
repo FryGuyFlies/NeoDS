@@ -357,6 +357,7 @@ bool neoSystemOpen(const char* szFileName)
 	neoInstallProtection();
 	//neoSystemIrq(INTR_COLDBOOT);
 	if(NEOIPC->globalAudioEnabled) {
+		NEOIPC->audioStreamCount = 0;
 		neoAudioStreamInit();
 		neoIPCSendCommand(NEOARM7_RESET);
 	} else {

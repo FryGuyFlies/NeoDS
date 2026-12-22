@@ -8,6 +8,7 @@ GUIOBJ_DECLARE(TGuiConsole)
 };
 
 void guiConsoleDump();
+void guiConsoleSavePanic();
 void guiConsoleLog(const char* szText);
 void guiConsoleLogf(const char* szText, ...);
 void guiConsoleLogfv(const char* szFormat, va_list v);
