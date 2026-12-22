@@ -35,7 +35,7 @@ bool neoVideoIsFramePending();
 void neoVideoSetSize(TNeoVideoSize size);
 TNeoVideoSize neoVideoGetSize();
 
-#define FRAME_VCOUNT_CUTOFF 186
+#define FRAME_VCOUNT_CUTOFF 190
 
 //u16 neoVideoReadPal16(u32 a);
 //NEOIO_DEFINE_READ(neoVideoReadPal);

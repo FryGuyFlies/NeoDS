@@ -28,6 +28,7 @@ void neoSpriteInit();
 void neoSpriteExit();
 void neoDrawSprites();
 void neoLoadSprites();
+extern u32 g_spriteTransferIndex;
 
 //from NeoVideoPalette.c
 void neoPaletteInit();
@@ -152,15 +153,27 @@ void vblankIntr()
 	if(g_framePending == 1) {
 		s_vblankOverruns++;
 	}
-	if(g_framePending == 2) {
+	if(g_framePending == 1) {
+		if(g_spriteTransferIndex > 0) {
+			s_lastVbStartVc = VCOUNT;
+			neoLoadSprites();
+			s_lastVbEndVc = VCOUNT;
+		}
+		if(g_spriteTransferIndex == 0) {
+			GFX_FLUSH = 0;
+			g_framePending = 2;
+		}
+	} else if(g_framePending == 2) {
+		extern u32 g_spriteTransferIndex;
 		s_lastVbStartVc = VCOUNT;
 		neoLoadSprites();
-		neoLoadPalette();
-		neoLoadTiles();
+		if(g_spriteTransferIndex == 0) {
+			neoLoadPalette();
+			neoLoadTiles();
+			g_framePending = 0;
+			g_frames++;
+		}
 		s_lastVbEndVc = VCOUNT;
-		
-		g_framePending = 0;
-		g_frames++;
 	}
 
 	//antialias tile layer
@@ -199,8 +212,11 @@ static void vcountIntr()
 	neoResetContext(); //reload global register variable
 
 	if(g_framePending == 1) {
-		GFX_FLUSH = 0;
-		g_framePending = 2;
+		extern u32 g_spriteTransferIndex;
+		if(g_spriteTransferIndex == 0) {
+			GFX_FLUSH = 0;
+			g_framePending = 2;
+		}
 	}
 	g_neo = (TNeoContext*)saveR7;
 }
@@ -370,7 +386,7 @@ void neoVideoDrawFrame()
 	const u16 endVc = VCOUNT;
 	u8 flushMode = 0;
 	irqDisable(IRQ_VCOUNT | IRQ_VBLANK);
-	if(VCOUNT >= FRAME_VCOUNT_CUTOFF) {
+	if(VCOUNT >= FRAME_VCOUNT_CUTOFF && VCOUNT < 192 && g_spriteTransferIndex == 0) {
 		GFX_FLUSH = 0;
 		g_framePending = 2;
 		flushMode = 2;

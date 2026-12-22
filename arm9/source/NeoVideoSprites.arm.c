@@ -81,7 +81,8 @@ static u8 g_spriteUsed[SPRITE_NUMBER / 8] ALIGN(32);
 
 static u8 g_spriteLoadBuffer[SPRITE_MAX_LOAD * SPRITE_CACHE_ENTRY_SIZE] ALIGN(512);
 static TSpriteTransferEntry g_spriteTransfer[SPRITE_MAX_LOAD] ALIGN(32);
-static u32 g_spriteTransferIndex ALIGN(32);
+u32 g_spriteTransferIndex ALIGN(32);
+static u32 g_spriteTransferHead ALIGN(32);
 u32 g_spriteCount;
 volatile u32 g_diagMaxPolys = 0;
 volatile u32 g_diagMinPolys = 9999;
@@ -211,9 +212,12 @@ void neoSpriteInit()
 	} else if(ramFree >= 5*MB) {
 		cache2Size = 4*MB;
 		g_spriteCache2InMainRam = true;
-	} else if(ramFree >= 320*KB) {
-		cache2Size = (ramFree - 512*KB) & ~(SPRITE_CACHE2_ENTRY_SIZE - 1);
-		g_spriteCache2InMainRam = true;
+	} else if(ramFree >= 128*KB) {
+		const u32 reserve = 64*KB + neoSystemRegionSize(NEOROM_FIXEDDATA);
+		if(ramFree > reserve + SPRITE_CACHE2_ENTRY_SIZE) {
+			cache2Size = (ramFree - reserve) & ~(SPRITE_CACHE2_ENTRY_SIZE - 1);
+			g_spriteCache2InMainRam = true;
+		}
 	}
 
 	if(cache2Size > 0) {
@@ -334,6 +338,7 @@ void neoDrawSprites()
 	u32 i;
 
 	g_diagSprVcStart = VCOUNT;
+	g_spriteTransferHead = 0;
 	g_spriteTransferIndex = 0;
 
 	//prep dma
@@ -443,7 +448,7 @@ void neoDrawSprites()
 			if(cache1Index == CACHE_ENTRY_NULL) l1Misses++;
 			const bool canTransfer = (i >= 64)
 				? (g_spriteTransferIndex < SPRITE_MAX_LOAD)
-				: (bgTransfers < (SPRITE_MAX_LOAD - 16) && g_spriteTransferIndex < SPRITE_MAX_LOAD);
+				: (bgTransfers < (SPRITE_MAX_LOAD - 8) && g_spriteTransferIndex < SPRITE_MAX_LOAD);
 			if(cache1Index == CACHE_ENTRY_NULL && spritesUsed < SPRITE_CACHE_COUNT && canTransfer) {
 				// Fast 4-step bounded scan: avoid current frame & prefer entries > 1 frame old
 				u32 evictScan = 0;
@@ -488,18 +493,6 @@ void neoDrawSprites()
 					} else {
 						if(!g_spriteCache2InMainRam) systemSlot2Unlock();
 						cache2Index = g_spriteTable2[cache2EntryIndex];
-						if(cache2Index == CACHE_ENTRY_NULL && sdMisses >= 8) {
-							// Defer excess SD reads to next frame to keep 60 FPS locked; undo cache1 reservation
-							if(!g_spriteCache2InMainRam) systemSlot2Lock();
-							g_spriteTable[cacheEntryIndex] = CACHE_ENTRY_NULL;
-							g_spriteCache[cache1Index].index = CACHE_ENTRY_NULL;
-							g_spriteTransferIndex--;
-							if(i < 64) bgTransfers--;
-							g_diagDroppedSprites++;
-							droppedThisFrame++;
-							matrixDirty = true;
-							goto skipTile;
-						}
 						if(cache2Index == CACHE_ENTRY_NULL) {
 							sdMisses++;
 							// Second-chance CLOCK eviction: preserve sprite blocks used in the last 4 frames
@@ -636,6 +629,9 @@ skipTile:
 	//wait for final dma to end
 	while(DMA_SRC(3) & DMA_BUSY) continue;
 	while(GFX_BUSY) continue;
+	if(g_spriteTransferIndex > 0) {
+		DC_FlushRange(g_spriteLoadBuffer, g_spriteTransferIndex * SPRITE_CACHE_ENTRY_SIZE);
+	}
 	g_diagSprVcEnd = VCOUNT;
 	g_diagLastSwQuads = swQuads;
 	g_diagLastSdMisses = sdMisses;
@@ -649,24 +645,36 @@ skipTile:
 
 void neoLoadSprites()
 {
-	if(g_spriteTransferIndex == 0) return;
-	const u8* restrict pSrc = g_spriteLoadBuffer;
-	const TSpriteTransferEntry* restrict pTransfer = g_spriteTransfer;
+	if(g_spriteTransferHead >= g_spriteTransferIndex) return;
+	const u32 head = g_spriteTransferHead;
+	const u32 count = g_spriteTransferIndex;
+	const u8* restrict pSrc = g_spriteLoadBuffer + head * SPRITE_CACHE_ENTRY_SIZE;
+	const TSpriteTransferEntry* restrict pTransfer = &g_spriteTransfer[head];
 	volatile u32 dummy;
-	s32 i;
-
-	DC_FlushRange(g_spriteLoadBuffer, g_spriteTransferIndex * SPRITE_CACHE_ENTRY_SIZE);
+	u32 cur = head;
 
 	//allocate texture memory to cpu
 	u32 banks = vramSetPrimaryBanks(VRAM_A_LCD, VRAM_B_LCD, VRAM_C_LCD, VRAM_D_LCD);
 
-	//dma new sprites into texture memory
-	for(i = g_spriteTransferIndex - 1; i >= 0 ; i--, pTransfer++) {
-		DMA_SRC(3) = (u32)pSrc;
-		DMA_DEST(3) = (u32)pTransfer->pDst;
-		DMA_CR(3) = DMA_COPY_WORDS | (SPRITE_CACHE_ENTRY_SIZE >> 2);
-		pSrc += SPRITE_CACHE_ENTRY_SIZE;
-		//wait for dma to stat
+	//dma new sprites into texture memory in coalesced bursts, yielding before VCOUNT 210 so 3D GX has VRAM by 214
+	while(cur < count) {
+		if(cur > head && VCOUNT >= 210 && VCOUNT < 262) {
+			break;
+		}
+		u8* dstStart = (u8*)pTransfer->pDst;
+		const u8* srcStart = pSrc;
+		u32 run = 1;
+		while(cur + run < count && run < 32 &&
+		      (u8*)pTransfer[run].pDst == dstStart + run * SPRITE_CACHE_ENTRY_SIZE) {
+			run++;
+		}
+		DMA_SRC(3) = (u32)srcStart;
+		DMA_DEST(3) = (u32)dstStart;
+		DMA_CR(3) = DMA_COPY_WORDS | ((run * SPRITE_CACHE_ENTRY_SIZE) >> 2);
+		pSrc += run * SPRITE_CACHE_ENTRY_SIZE;
+		pTransfer += run;
+		cur += run;
+		//wait for dma to finish
 		dummy = DMA_CR(3);
 		dummy = DMA_CR(3);
 		(void)dummy;
@@ -675,4 +683,11 @@ void neoLoadSprites()
 
 	//give texture memory back to gpu
 	vramRestorePrimaryBanks(banks);
+
+	if(cur >= count) {
+		g_spriteTransferHead = 0;
+		g_spriteTransferIndex = 0;
+	} else {
+		g_spriteTransferHead = cur;
+	}
 }
