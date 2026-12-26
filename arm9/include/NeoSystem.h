@@ -328,8 +328,8 @@ void neoSystemIrq(u32 irq);
 
 register TNeoContext* g_neo asm("r7");
 
-#define NEO_SYSTEM_SECTION DTCM_BSS
-//#define NEO_SYSTEM_SECTION 
+//#define NEO_SYSTEM_SECTION DTCM_BSS
+#define NEO_SYSTEM_SECTION 
 extern TNeoContext g_neoContext;
 extern TNeoRomHeader g_header;
 
