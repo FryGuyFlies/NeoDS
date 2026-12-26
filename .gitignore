@@ -10,3 +10,4 @@ build
 # NeoDsConvert cross-platform build outputs
 *.o
 NeoDsConvert/bin/
+.DS_Store
