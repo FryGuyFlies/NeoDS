@@ -213,7 +213,7 @@ void neoSpriteInit()
 		cache2Size = 4*MB;
 		g_spriteCache2InMainRam = true;
 	} else if(ramFree >= 128*KB) {
-		const u32 reserve = 64*KB + neoSystemRegionSize(NEOROM_FIXEDDATA);
+		const u32 reserve = 96*KB + neoSystemRegionSize(NEOROM_FIXEDDATA);
 		if(ramFree > reserve + SPRITE_CACHE2_ENTRY_SIZE) {
 			cache2Size = (ramFree - reserve) & ~(SPRITE_CACHE2_ENTRY_SIZE - 1);
 			g_spriteCache2InMainRam = true;

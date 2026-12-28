@@ -115,6 +115,9 @@ static void neoSystem7Pause()
 		if(NEOIPC->globalAudioEnabled) {
 			neoAudioUpdate();
 		}
+#if NEO_ENABLE_LPCM_SIDECAR
+		neoLpcmArm7Vblank();
+#endif
 		swiWaitForVBlank();
 	}
 
@@ -153,6 +156,9 @@ static void neoSystem7ProcessCommands()
 		}
 		command = neoIPCRecvCommand();
 	}
+#if NEO_ENABLE_LPCM_SIDECAR
+	neoLpcmArm7Update();
+#endif
 }
 
 void neoSystem7Init()
@@ -185,6 +191,9 @@ void neoSystem7Execute()
 		}
 		swiIntrWait(1, IRQ_VCOUNT);
 		neoAudioUpdate();
+#if NEO_ENABLE_LPCM_SIDECAR
+		neoLpcmArm7Vblank();
+#endif
 		//neoYM2610StreamProcess();
 		NEOIPC->arm7Alive++;
 	}

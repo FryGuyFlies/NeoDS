@@ -33,6 +33,7 @@ static u8 g_tileLoadBuffer[TILE_MAX_LOAD * TILE_CACHE_ENTRY_SIZE] ALIGN(32);
 static void* g_tileLoadAddr[TILE_MAX_LOAD] ALIGN(32);
 static u32 g_tileLoadIndex = 0;
 static u8* g_fixedRomRam = NULL;
+static u16 s_tileMapShadow[64 * 32] ALIGN(32);
 
 void neoFixedInit()
 {
@@ -55,7 +56,7 @@ void neoFixedInit()
 	REG_BLDCNT = BLEND_ALPHA | BLEND_SRC_BG2 | BLEND_DST_BG3;
 	REG_BLDALPHA = (8 << 0) | (8 << 8);
 
-	g_neo->pTileBuffer = (u16*)neoSystemVramHAlloc(64 * 32 * sizeof(u16));
+	g_neo->pTileBuffer = s_tileMapShadow;
 
 	for(i = 0; i < TILE_TABLE_SIZE; i++) {
 		g_tileTable[i] = CACHE_ENTRY_NULL;
@@ -242,6 +243,6 @@ void neoLoadTiles()
 	// dma tilemap buffer
 	void* dest = (void*)0x0600e000;
 	int size = 64*32*sizeof(u16);
+	DC_FlushRange(g_neo->pTileBuffer, size);
 	dmaCopyWords(3, g_neo->pTileBuffer, dest, size);
-	DC_FlushRange(dest, size);
 }

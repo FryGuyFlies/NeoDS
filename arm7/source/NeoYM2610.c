@@ -118,10 +118,17 @@ static void ymUpdateArriveEnd()
 			NEOIPC->adpcmaFinished[i] = 0;
 		}
 	}
+#if NEO_ENABLE_LPCM_SIDECAR
+	if(!NEOIPC->lpcmActive && NEOIPC->adpcmaFinished[6]) {
+		g_ym2610.adpcmArriveEnd |= g_ym2610.adpcmb.flagMask;
+		NEOIPC->adpcmaFinished[6] = 0;
+	}
+#else
 	if(NEOIPC->adpcmaFinished[6]) {
 		g_ym2610.adpcmArriveEnd |= g_ym2610.adpcmb.flagMask;
 		NEOIPC->adpcmaFinished[6] = 0;
 	}
+#endif
 }
 
 static void ymOPNModeWrite(u16 r, u8 v)
@@ -547,6 +554,58 @@ static void ymADPCMBWrite(u32 r, u8 v)
 {
 	u32 i;
 	u16 v16;
+
+#if NEO_ENABLE_LPCM_SIDECAR
+	if(NEOIPC->lpcmActive) {
+		switch(r) {
+		case 0x00:
+			if(v & 0x01) v = 0; // reset
+			g_ym2610.adpcmb.portstate = v & (0x80|0x40|0x20|0x10|0x01);
+			ymUpdateArriveEnd();
+			if((v & 0x80) && g_ym2610.adpcmb.start < NEOIPC->audioRomSize) {
+				g_ym2610.adpcmb.curAddr = g_ym2610.adpcmb.start;
+				g_ym2610.adpcmb.fracAccum = 0;
+				g_ym2610.adpcmb.playing = 1;
+			} else if(!(v & 0x80)) {
+				g_ym2610.adpcmb.playing = 0;
+			}
+			return;
+		case 0x01:
+			g_ym2610.adpcmb.pan = (v >> 6) & 0x03;
+			g_ym2610.adpcmb.control = v;
+			return;
+		case 0x02:
+		case 0x03:
+			g_ym2610.adpcmb.start =
+				((g_ym2610.reg[0x13] * 0x0100) | g_ym2610.reg[0x12]) << ADPCMB_ADDRESS_SHIFT;
+			return;
+		case 0x04:
+		case 0x05:
+			g_ym2610.adpcmb.end =
+				((g_ym2610.reg[0x15] * 0x0100) | g_ym2610.reg[0x14]) << ADPCMB_ADDRESS_SHIFT;
+			g_ym2610.adpcmb.end += (1 << ADPCMB_ADDRESS_SHIFT) - 1;
+			return;
+		case 0x09:
+		case 0x0a:
+			g_ym2610.adpcmb.delta = ((g_ym2610.reg[0x1a] * 0x0100) | g_ym2610.reg[0x19]);
+			return;
+		case 0x0b:
+			g_ym2610.adpcmb.level = v;
+			return;
+		case 0x0c:
+			ymUpdateArriveEnd();
+			for(i = 0; i < 6; i++) {
+				g_ym2610.adpcma[i].flagMask = (~v) & (1 << i);
+			}
+			g_ym2610.adpcmb.flagMask = 0x80 & (~v);
+			g_ym2610.adpcmArriveEnd &= (~v);
+			return;
+		default:
+			return;
+		}
+	}
+#endif
+
 	//NOTE - the ymdeltat unit can access cpu memory or external rom/ram
 	//the version of the ymdeltat on the ym2610 only accesses external rom
 	//so that's all I care about here
@@ -857,5 +916,26 @@ void neoYM2610Process()
 		}
 	}
 	ymSSGEnvelopeProcess();
+
+#if NEO_ENABLE_LPCM_SIDECAR
+	if(NEOIPC->lpcmActive && g_ym2610.adpcmb.playing) {
+		// ADPCM-B byte rate = (NEO_ADPCMB_RATE * delta / 65536) / 2 bytes/sec.
+		// Fixed-point 16.16 bytes per YM2610 tick (max delta*rate/2 < 2^31):
+		const u32 step = (g_ym2610.adpcmb.delta * (NEO_ADPCMB_RATE / 2u)) / YM2610_UPDATE_RATE;
+		g_ym2610.adpcmb.fracAccum += step;
+		const u32 adv = g_ym2610.adpcmb.fracAccum >> 16;
+		g_ym2610.adpcmb.fracAccum &= 0xFFFFu;
+		g_ym2610.adpcmb.curAddr += adv;
+
+		if(g_ym2610.adpcmb.curAddr >= g_ym2610.adpcmb.end) {
+			g_ym2610.adpcmArriveEnd |= g_ym2610.adpcmb.flagMask;
+			if(g_ym2610.adpcmb.portstate & 0x10) {
+				g_ym2610.adpcmb.curAddr = g_ym2610.adpcmb.start;
+			} else {
+				g_ym2610.adpcmb.playing = 0;
+			}
+		}
+	}
+#endif
 }
 

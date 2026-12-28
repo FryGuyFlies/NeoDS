@@ -22,6 +22,11 @@ void neoAudioUpdate();
 void neoAudioBufferWrite16(vu16* reg, u16 value, u16 mask);
 void neoAudioBufferWrite32(vu32* reg, u32 value, u32 mask);
 
+#if NEO_ENABLE_LPCM_SIDECAR
+void neoLpcmArm7Update();
+void neoLpcmArm7Vblank();
+#endif
+
 //commands are processed by the arm9 1 audio frame in the future
 
 #endif

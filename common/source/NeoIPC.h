@@ -1,6 +1,8 @@
 #ifndef _NEO_IPC_H
 #define _NEO_IPC_H
 
+#include "NeoSystemCommon.h"
+
 #define NEOIPC_MAX_ARGS 4
 
 #define NEO_COMMAND_QUEUE_SIZE 64
@@ -112,6 +114,30 @@ typedef struct _TNeoIPC {
 	u8 misc; //used for random debugging things
 	u32 arm9Command;
 	u32 arm7Command;
+
+#if NEO_ENABLE_LPCM_SIDECAR
+	// Appended after existing fields so all NEOIPC_* assembly offsets remain unchanged.
+	// ARM9 only sets lpcmActive = 1 on NEO_HW_DSLITE_4MB when a valid NPCM v1 .pcm opens.
+	u8  lpcmActive;                             // 1 when LPCM sidecar is active and ADPCM-B is suppressed
+	u8  bgmTrack;                               // Last non-control Z80 sound command byte
+	u8  bgmPlaying;                             // 1 while BGM track is active, 0 after stop/mute/reset
+	u8  bgmLoop;                                // 1 if active track loops (loopOffset != NPCM_ONE_SHOT)
+
+	// ARM7 -> ARM9 Z80 sound command queue (prevents dropped rapid commands between ARM9 frames)
+	u8  audioCmdQueue[LPCM_CMD_QUEUE_SIZE];     // Raw Z80 sound command bytes
+	u8  audioCmdHead;                           // Written by ARM7
+	u8  audioCmdTail;                           // Written by ARM9
+
+	// ARM9 -> ARM7 SCHANNEL(6) control handshake
+	u8  lpcmCmd;                                // ELpcmCmd (written by ARM9)
+	u8  lpcmCmdSeq;                             // Incremented by ARM9 on new command
+	u8  lpcmAckSeq;                             // Matched by ARM7 once command is applied
+	u8  lpcmBitDepth;                           // 8 or 16
+	u8  lpcmChannels;                           // 1 (mono)
+	u16 lpcmSampleRate;                         // e.g., 22050
+	u32 lpcmRingAddr;                           // Uncached main RAM address of 16 KB buffer
+	u32 lpcmPlayPos;                            // [0..LPCM_RING_SIZE-1] updated by ARM7
+#endif
 } TNeoIPC;
 
 //regular IPC occurs at 0x027FF000, ld script reserves 4*KB,

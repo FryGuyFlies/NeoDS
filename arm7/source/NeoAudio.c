@@ -27,6 +27,85 @@ static volatile u32 g_eventProcessed;
 static u8 g_audioIOMap[256] ALIGN(4);
 static u32 g_lastTimer = 0;
 
+#if NEO_ENABLE_LPCM_SIDECAR
+#define NDS_AUDIO_CLOCK_HZ      16756991u
+#define NDS_AUDIO_CYCLES_FRAME  280095u     // (355 * 263 * 3) audio ticks per VBlank
+
+static u8  s_lpcmHardwareActive = 0;
+static u32 s_lpcmPeriodCycles   = 760u;
+static u32 s_lpcmCycleAccum     = 0;
+static u8  s_lpcmBytesPerSample = 1;
+
+static void neoLpcmStopChannel6(void)
+{
+	SCHANNEL_CR(6) = 0;
+	s_lpcmHardwareActive = 0;
+	s_lpcmCycleAccum = 0;
+	NEOIPC->lpcmPlayPos = 0;
+}
+
+static void neoLpcmStartChannel6(void)
+{
+	const u32 ringAddr = NEOIPC->lpcmRingAddr;
+	if(ringAddr == 0 || (ringAddr & 3u) != 0u) {
+		neoLpcmStopChannel6();
+		return;
+	}
+
+	const u16 rate = NEOIPC->lpcmSampleRate ? NEOIPC->lpcmSampleRate : 22050u;
+	u32 period = NDS_AUDIO_CLOCK_HZ / rate;
+	if(period < 1u) period = 1u;
+	else if(period > 0xFFFFu) period = 0xFFFFu;
+
+	const u16 timerReload = (u16)(0x10000u - period);
+	const u32 format = (NEOIPC->lpcmBitDepth == 16) ? SOUND_FORMAT_16BIT : SOUND_FORMAT_8BIT;
+
+	SCHANNEL_CR(6) = 0;
+	SCHANNEL_SOURCE(6)       = ringAddr;
+	SCHANNEL_TIMER(6)        = timerReload;
+	SCHANNEL_REPEAT_POINT(6) = 0;
+	SCHANNEL_LENGTH(6)       = LPCM_RING_SIZE >> 2;
+
+	s_lpcmPeriodCycles   = period;
+	s_lpcmCycleAccum     = 0;
+	s_lpcmBytesPerSample = (NEOIPC->lpcmBitDepth == 16) ? 2 : 1;
+	NEOIPC->lpcmPlayPos  = 0;
+	s_lpcmHardwareActive = 1;
+
+	SCHANNEL_CR(6) = SCHANNEL_ENABLE | SOUND_REPEAT | format | SOUND_VOL(127) | SOUND_PAN(64);
+}
+
+void neoLpcmArm7Update()
+{
+	const u8 seq = NEOIPC->lpcmCmdSeq;
+	if(seq != NEOIPC->lpcmAckSeq) {
+		const u8 cmd = NEOIPC->lpcmCmd;
+		if(cmd == LPCM_CMD_START && NEOIPC->lpcmActive) {
+			neoLpcmStartChannel6();
+		} else if(cmd == LPCM_CMD_STOP) {
+			neoLpcmStopChannel6();
+		}
+		NEOIPC->lpcmAckSeq = seq;
+	}
+}
+
+void neoLpcmArm7Vblank()
+{
+	neoLpcmArm7Update();
+
+	if(!s_lpcmHardwareActive) {
+		return;
+	}
+
+	const u32 cycles  = s_lpcmCycleAccum + NDS_AUDIO_CYCLES_FRAME;
+	const u32 samples = cycles / s_lpcmPeriodCycles;
+	s_lpcmCycleAccum  = cycles % s_lpcmPeriodCycles;
+
+	const u32 advance = samples * s_lpcmBytesPerSample;
+	NEOIPC->lpcmPlayPos = (NEOIPC->lpcmPlayPos + advance) & (LPCM_RING_SIZE - 1u);
+}
+#endif
+
 static void neoAudioDoWrite(const TNeoAudioEvent* pEvent)
 {
 	/*u32 value;
@@ -135,6 +214,11 @@ void neoAudioShutdown()
 	g_eventSent = 0;
 	g_eventProcessed = 0;
 	g_lastTimer = 0;
+#if NEO_ENABLE_LPCM_SIDECAR
+	s_lpcmHardwareActive = 0;
+	s_lpcmCycleAccum = 0;
+	NEOIPC->lpcmPlayPos = 0;
+#endif
 
 	//disable all timer and audio registers
 	for(i = 0; i < 4; i++) {
@@ -176,7 +260,12 @@ void neoAudioReset()
 	TIMER_DATA(3) = 0;//65536 - NEO_ADPCMA_STREAM_SIZE;
 	TIMER_CR(3) = 0;//TIMER_ENABLE | TIMER_CASCADE | TIMER_IRQ_REQ;
 
-	for(i = 0; i < 7; i++) {
+#if NEO_ENABLE_LPCM_SIDECAR
+	const u32 hwChannels = NEOIPC->lpcmActive ? 6u : 7u;
+#else
+	const u32 hwChannels = 7u;
+#endif
+	for(i = 0; i < hwChannels; i++) {
 		//set up 6 adpcma channels + 1 adpcmb channel
 		neoAudioIOWrite32(&SCHANNEL_SOURCE(i), (u32)NEOIPC->pAdpcmBuffer[i]); //adpcm buffer
 

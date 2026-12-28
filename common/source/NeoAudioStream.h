@@ -21,6 +21,8 @@
 
 #ifdef ARM9
 
+#include "NeoSystemCommon.h"
+
 typedef struct _TNeoADPCMStream {
 	u32 offset;
 	u32 end;
@@ -35,9 +37,13 @@ typedef struct _TNeoADPCMBStream {
 	s32 frequency;
 } TNeoADPCMBStream;
 
-void neoAudioStreamInit();
+void neoAudioStreamInit(const char* szRomFileName);
 void neoAudioStreamReset();
 void neoAudioStreamProcess();
+#if NEO_ENABLE_LPCM_SIDECAR
+void neoAudioStreamClose(void);
+void neoAudioStreamLpcmUpdate(u32 sdMissCount);
+#endif
 //void neoAudioSetEnabled(bool enable);
 
 #endif

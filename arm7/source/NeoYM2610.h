@@ -14,6 +14,11 @@ typedef struct _TADPCMBChannel {
 	u32 end;
 	u32 delta;
 	u32 lastDelta; //last delta that was sent to the arm9
+#if NEO_ENABLE_LPCM_SIDECAR
+	u32 curAddr;
+	u32 fracAccum;
+	u8 playing;
+#endif
 	u8 level; //volume
 	u8 portstate;
 	u8 control;

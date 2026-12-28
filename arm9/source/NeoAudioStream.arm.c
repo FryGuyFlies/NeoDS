@@ -1,5 +1,7 @@
 #include "Default.h"
+#include <malloc.h>
 #include <nds/arm9/cache.h>
+#include <nds/bios.h>
 #include <nds/system.h>
 #include "EmuSystem.h"
 #include "NeoSystem.h"
@@ -61,12 +63,11 @@ s16 g_jediTable[49 * 16 * 2] ALIGN(32);
 //this needs to fit in 8 bit index
 //in addition, need 1 index for invalid, 1 for prev, and 1 for next
 #define ADPCM_ENTRY_SHIFT 12
-#define ADPCM_CACHE_COUNT 96
 #define ADPCM_ROM_SIZE (16*MB)
 #define ADPCM_ENTRY_SIZE (1 << ADPCM_ENTRY_SHIFT)
 #define ADPCM_ENTRY_COUNT (ADPCM_ROM_SIZE / ADPCM_ENTRY_SIZE)
 
-#if ADPCM_CACHE_COUNT < 253
+#if ADPCM_CACHE_COUNT_FULL < 253
 #define ADPCM_INVALID_ENTRY 0xff
 #else
 #define ADPCM_INVALID_ENTRY 0xff00
@@ -74,7 +75,7 @@ s16 g_jediTable[49 * 16 * 2] ALIGN(32);
 
 typedef struct _TADPCMCacheEntry {
 	u16 index;
-#if ADPCM_CACHE_COUNT < 253
+#if ADPCM_CACHE_COUNT_FULL < 253
 	u8 next;
 	u8 prev;
 #else
@@ -83,29 +84,306 @@ typedef struct _TADPCMCacheEntry {
 #endif
 } TADPCMCacheEntry;
 
-#if ADPCM_CACHE_COUNT < 253
+#if ADPCM_CACHE_COUNT_FULL < 253
 static u8 g_adpcmTable[ADPCM_ENTRY_COUNT] ALIGN(32);
 #else
 static u16 g_adpcmTable[ADPCM_ENTRY_COUNT] ALIGN(32);
 #endif
 
-#define ADPCM_CACHE_MAX (ADPCM_CACHE_COUNT + 2)
+#define ADPCM_CACHE_MAX (ADPCM_CACHE_COUNT_FULL + 2)
+static u32 g_adpcmCacheCount = ADPCM_CACHE_COUNT_FULL;
 static u8* g_adpcmCache;
 volatile u32 g_diagAdpcmSkips = 0;
 volatile u32 g_diagAdpcmMisses = 0;
 static TADPCMCacheEntry g_adpcmEntry[ADPCM_CACHE_MAX] ALIGN(32);
 
-#define LRU_HEAD ADPCM_CACHE_COUNT
-#define LRU_TAIL (ADPCM_CACHE_COUNT+1)
+#define LRU_HEAD ADPCM_CACHE_COUNT_FULL
+#define LRU_TAIL (ADPCM_CACHE_COUNT_FULL + 1)
 
-void neoAudioStreamInit()
+#if NEO_ENABLE_LPCM_SIDECAR
+// Max consecutive frames with sdMissCount > 0 before forcing an inactive-half
+// refill anyway so sustained SD streaming cannot stall BGM into a stale loop.
+#define LPCM_MAX_REFILL_STALL_FRAMES 12u
+
+static s32              s_pcmFd             = -1;
+static u32              s_pcmFileSize       = 0;
+static TNpcmHeader      s_npcmHdr;
+static TNpcmTrackEntry  s_npcmTracks[NPCM_TRACK_COUNT];
+static u8*              s_lpcmRingCached    = NULL;
+static u8*              s_lpcmRingUncached  = NULL;
+
+static bool             s_trackActive       = false;
+static bool             s_oneShotDraining   = false;
+static u8               s_curTrackId        = 0;
+static u8               s_drainHalvesLeft   = 0;
+static u32              s_curTrackStart     = 0;
+static u32              s_curTrackLen       = 0;
+static u32              s_curTrackLoop      = NPCM_ONE_SHOT;
+static u32              s_readCursor        = 0;
+static u8               s_lastHalf          = 0;
+static u8               s_refillMask        = 0;
+static u8               s_refillStallFrames = 0;
+
+static void lpcmSendCmdWait(ELpcmCmd cmd)
+{
+	const u8 nextSeq = (u8)(NEOIPC->lpcmCmdSeq + 1u);
+	NEOIPC->lpcmCmd    = (u8)cmd;
+	NEOIPC->lpcmCmdSeq = nextSeq;
+	while(NEOIPC->lpcmAckSeq != nextSeq) {
+		swiDelay(128);
+	}
+}
+
+static void lpcmFillHalf(u8* dst)
+{
+	u32 remaining = LPCM_HALF_SIZE;
+	u8* out = dst;
+
+	if(s_oneShotDraining || s_curTrackLen == 0 || s_pcmFd < 0) {
+		memset(out, 0, LPCM_HALF_SIZE);
+		return;
+	}
+
+	while(remaining > 0) {
+		if(s_readCursor >= s_curTrackLen) {
+			if(s_curTrackLoop != NPCM_ONE_SHOT && s_curTrackLoop < s_curTrackLen) {
+				s_readCursor = s_curTrackLoop;
+				systemRawSeek(s_pcmFd, s_curTrackStart + s_readCursor);
+			} else {
+				memset(out, 0, remaining);
+				s_oneShotDraining = true;
+				s_drainHalvesLeft = 2;
+				break;
+			}
+		}
+
+		const u32 avail = s_curTrackLen - s_readCursor;
+		const u32 toRead = (remaining < avail) ? remaining : avail;
+		const s32 got = systemRawRead(s_pcmFd, out, toRead);
+		if(got <= 0) {
+			memset(out, 0, remaining);
+			s_oneShotDraining = true;
+			s_drainHalvesLeft = 2;
+			break;
+		}
+
+		s_readCursor += (u32)got;
+		out          += (u32)got;
+		remaining    -= (u32)got;
+		if((u32)got < toRead) {
+			memset(out, 0, remaining);
+			s_oneShotDraining = true;
+			s_drainHalvesLeft = 2;
+			break;
+		}
+	}
+}
+
+static void lpcmStartTrack(u8 trackId)
+{
+	const TNpcmTrackEntry* entry = &s_npcmTracks[trackId];
+	const u32 dataMin = sizeof(TNpcmHeader) + NPCM_TRACK_COUNT * sizeof(TNpcmTrackEntry);
+	if(entry->dataOffset == 0 || entry->byteLength == 0 || s_pcmFd < 0) {
+		return; // SFX or unmapped command: leave BGM untouched
+	}
+	if(entry->dataOffset < dataMin || entry->dataOffset > s_pcmFileSize ||
+	   entry->byteLength > s_pcmFileSize - entry->dataOffset) {
+		return; // Corrupt out-of-bounds track entry
+	}
+
+	lpcmSendCmdWait(LPCM_CMD_STOP);
+
+	s_curTrackId        = trackId;
+	s_curTrackStart     = entry->dataOffset;
+	s_curTrackLen       = entry->byteLength;
+	s_curTrackLoop      = entry->loopOffset;
+	if(s_curTrackLoop != NPCM_ONE_SHOT && s_npcmHdr.bitDepth == 16) {
+		s_curTrackLoop &= ~1u; // Keep 16-bit PCM sample alignment
+	}
+	s_readCursor        = 0;
+	s_oneShotDraining   = false;
+	s_drainHalvesLeft   = 0;
+	s_lastHalf          = 0;
+	s_refillMask        = 0;
+	s_refillStallFrames = 0;
+	s_trackActive       = true;
+
+	NEOIPC->bgmLoop = (s_curTrackLoop != NPCM_ONE_SHOT && s_curTrackLoop < s_curTrackLen) ? 1 : 0;
+
+	systemRawSeek(s_pcmFd, s_curTrackStart);
+	lpcmFillHalf(s_lpcmRingUncached);
+	lpcmFillHalf(s_lpcmRingUncached + LPCM_HALF_SIZE);
+
+	lpcmSendCmdWait(LPCM_CMD_START);
+}
+
+static void lpcmStopTrack(void)
+{
+	if(s_trackActive) {
+		lpcmSendCmdWait(LPCM_CMD_STOP);
+		s_trackActive       = false;
+		s_oneShotDraining   = false;
+		s_refillMask        = 0;
+		s_refillStallFrames = 0;
+	}
+	NEOIPC->bgmPlaying = 0;
+}
+
+static bool lpcmTryOpenSidecar(const char* szRomFileName)
+{
+	if(!szRomFileName) return false;
+
+	// Extract stem (e.g. "blazstar" from "blazstar.neo" or "/roms/blazstar.neo")
+	const char* slash = strrchr(szRomFileName, '/');
+	const char* base = slash ? (slash + 1) : szRomFileName;
+	char stem[128];
+	snprintf(stem, sizeof(stem), "%s", base);
+	char* dot = strrchr(stem, '.');
+	if(dot) *dot = '\0';
+
+	char dirPrefix[128];
+	if(slash) {
+		size_t dlen = (size_t)(slash - szRomFileName);
+		if(dlen >= sizeof(dirPrefix)) dlen = sizeof(dirPrefix) - 1;
+		memcpy(dirPrefix, szRomFileName, dlen);
+		dirPrefix[dlen] = '\0';
+	} else {
+		dirPrefix[0] = '\0';
+	}
+
+	char candidates[3][256];
+	u32 candidateCount = 0;
+	snprintf(candidates[candidateCount++], sizeof(candidates[0]), "/roms/%s.pcm", stem);
+	if(dirPrefix[0] != '\0') {
+		snprintf(candidates[candidateCount++], sizeof(candidates[0]), "%s/%s.pcm", dirPrefix, stem);
+	}
+	snprintf(candidates[candidateCount++], sizeof(candidates[0]), "/%s.pcm", stem);
+
+	s_pcmFd = -1;
+	s_pcmFileSize = 0;
+	for(u32 i = 0; i < candidateCount; i++) {
+		s_pcmFd = systemRawOpenRead(candidates[i]);
+		if(s_pcmFd >= 0) {
+			systemWriteLine("LPCM sidecar opened: %s", candidates[i]);
+			break;
+		}
+	}
+	if(s_pcmFd < 0) return false;
+
+	s_pcmFileSize = systemFileSize(s_pcmFd);
+	const u32 minSize = sizeof(s_npcmHdr) + NPCM_TRACK_COUNT * sizeof(TNpcmTrackEntry);
+	if(s_pcmFileSize < minSize) {
+		systemRawClose(s_pcmFd);
+		s_pcmFd = -1;
+		s_pcmFileSize = 0;
+		return false;
+	}
+
+	if(systemRawRead(s_pcmFd, &s_npcmHdr, sizeof(s_npcmHdr)) != (s32)sizeof(s_npcmHdr)) {
+		systemRawClose(s_pcmFd);
+		s_pcmFd = -1;
+		s_pcmFileSize = 0;
+		return false;
+	}
+
+	if(memcmp(s_npcmHdr.magic, "NPCM", 4) != 0 ||
+	   s_npcmHdr.version != NPCM_VERSION ||
+	   s_npcmHdr.trackCount != NPCM_TRACK_COUNT ||
+	   s_npcmHdr.channels != 1 ||
+	   (s_npcmHdr.bitDepth != 8 && s_npcmHdr.bitDepth != 16) ||
+	   s_npcmHdr.sampleRate < 8000 || s_npcmHdr.sampleRate > 48000) {
+		systemRawClose(s_pcmFd);
+		s_pcmFd = -1;
+		s_pcmFileSize = 0;
+		return false;
+	}
+
+	const u32 tableBytes = NPCM_TRACK_COUNT * sizeof(TNpcmTrackEntry);
+	if(systemRawRead(s_pcmFd, s_npcmTracks, tableBytes) != (s32)tableBytes) {
+		systemRawClose(s_pcmFd);
+		s_pcmFd = -1;
+		s_pcmFileSize = 0;
+		return false;
+	}
+
+	return true;
+}
+
+void neoAudioStreamClose(void)
+{
+	if(NEOIPC->lpcmActive) {
+		lpcmStopTrack();
+		NEOIPC->lpcmActive = 0;
+	}
+	if(s_pcmFd >= 0) {
+		systemRawClose(s_pcmFd);
+		s_pcmFd = -1;
+		s_pcmFileSize = 0;
+	}
+}
+#endif
+
+void neoAudioStreamInit(const char* szRomFileName)
 {
 	s32 step, nib;
 	u32 i;
 
+#if NEO_ENABLE_LPCM_SIDECAR
+	neoAudioStreamClose();
+
+	NEOIPC->lpcmActive   = 0;
+	NEOIPC->bgmTrack     = 0;
+	NEOIPC->bgmPlaying   = 0;
+	NEOIPC->bgmLoop      = 0;
+	NEOIPC->audioCmdHead = 0;
+	NEOIPC->audioCmdTail = 0;
+	NEOIPC->lpcmCmd      = LPCM_CMD_NONE;
+	NEOIPC->lpcmCmdSeq   = 0;
+	NEOIPC->lpcmAckSeq   = 0;
+	NEOIPC->lpcmPlayPos  = 0;
+#endif
+
 	neoAudioStreamReset();
 
+#if NEO_ENABLE_LPCM_SIDECAR
+	bool lpcmReady = false;
+	if(neoSystemAllowLpcmSidecar() && lpcmTryOpenSidecar(szRomFileName)) {
+		if(!s_lpcmRingCached) {
+			s_lpcmRingCached = (u8*)memalign(32, LPCM_RING_SIZE);
+		}
+		if(s_lpcmRingCached) {
+			memset(s_lpcmRingCached, 0, LPCM_RING_SIZE);
+			DC_FlushRange(s_lpcmRingCached, LPCM_RING_SIZE);
+			s_lpcmRingUncached = (u8*)memUncached(s_lpcmRingCached);
+
+			NEOIPC->lpcmRingAddr   = (u32)s_lpcmRingUncached;
+			NEOIPC->lpcmSampleRate = s_npcmHdr.sampleRate;
+			NEOIPC->lpcmBitDepth   = s_npcmHdr.bitDepth;
+			NEOIPC->lpcmChannels   = s_npcmHdr.channels;
+			NEOIPC->lpcmActive     = 1;
+			lpcmReady = true;
+		} else {
+			// Fall back cleanly if the 16 KB ring allocation fails
+			systemWriteLine("LPCM ring alloc failed, using full ADPCM cache");
+			systemRawClose(s_pcmFd);
+			s_pcmFd = -1;
+			s_pcmFileSize = 0;
+		}
+	}
+
+	if(lpcmReady) {
+		// Reclaim 320 KB for Sprite Cache2 (16 * 4 KB = 64 KB vs 96 * 4 KB = 384 KB)
+		g_adpcmCacheCount = ADPCM_CACHE_COUNT_LPCM;
+		g_adpcmbBuffer = NULL;
+	} else {
+		g_adpcmCacheCount = ADPCM_CACHE_COUNT_FULL;
+		g_adpcmbBuffer = (u16*)neoSystemVramHAlloc(NEO_ADPCMB_STREAM_SIZE * 2);
+	}
+#else
+	(void)szRomFileName;
+	g_adpcmCacheCount = ADPCM_CACHE_COUNT_FULL;
 	g_adpcmbBuffer = (u16*)neoSystemVramHAlloc(NEO_ADPCMB_STREAM_SIZE * 2);
+#endif
 
 	g_neo->adpcmb.frequency = NEO_ADPCMA_RATE; //default to same rate as adpcma
 	g_neo->adpcmb.freqCounter = 0;
@@ -126,12 +404,12 @@ void neoAudioStreamInit()
 		}
 	}
 
-	g_adpcmCache = (u8*)systemRamAlloc(ADPCM_CACHE_COUNT * ADPCM_ENTRY_SIZE);
-	neoSystemLoadRegion(NEOROM_AUDODATA, g_adpcmCache, ADPCM_CACHE_COUNT * ADPCM_ENTRY_SIZE);
+	g_adpcmCache = (u8*)systemRamAlloc(g_adpcmCacheCount * ADPCM_ENTRY_SIZE);
+	neoSystemLoadRegion(NEOROM_AUDODATA, g_adpcmCache, g_adpcmCacheCount * ADPCM_ENTRY_SIZE);
 	for(i = 0; i < ADPCM_ENTRY_COUNT; i++) {
 		g_adpcmTable[i] = ADPCM_INVALID_ENTRY;
 	}
-	for(i = 0; i < ADPCM_CACHE_COUNT; i++) {
+	for(i = 0; i < g_adpcmCacheCount; i++) {
 		g_adpcmEntry[i].index = i;
 		g_adpcmEntry[i].next = i + 1;
 		g_adpcmEntry[i].prev = i - 1;
@@ -139,12 +417,12 @@ void neoAudioStreamInit()
 		g_adpcmTable[i] = i;
 	}
 	g_adpcmEntry[0].prev = LRU_HEAD;
-	g_adpcmEntry[ADPCM_CACHE_COUNT - 1].next = LRU_TAIL;
+	g_adpcmEntry[g_adpcmCacheCount - 1].next = LRU_TAIL;
 
 	g_adpcmEntry[LRU_HEAD].next = 0;
 	g_adpcmEntry[LRU_HEAD].prev = ADPCM_INVALID_ENTRY;
 	g_adpcmEntry[LRU_TAIL].next = ADPCM_INVALID_ENTRY;
-	g_adpcmEntry[LRU_TAIL].prev = ADPCM_CACHE_COUNT - 1;
+	g_adpcmEntry[LRU_TAIL].prev = g_adpcmCacheCount - 1;
 
 	g_neo->adpcmActive = 0;
 }
@@ -166,6 +444,16 @@ void neoAudioStreamReset()
 
 	g_audioFrame = NEOIPC->audioStreamCount;
 	g_buffer = (g_audioFrame % NEO_ADPCMA_BUFFER_SLOTS) * NEO_ADPCMA_STREAM_SIZE;
+
+#if NEO_ENABLE_LPCM_SIDECAR
+	s_lastHalf = 0;
+	s_refillMask = 0;
+	s_refillStallFrames = 0;
+	if(NEOIPC->lpcmActive && s_trackActive && s_pcmFd >= 0) {
+		// Restart confirmed active BGM track cleanly (e.g., after lid reopen)
+		lpcmStartTrack(s_curTrackId);
+	}
+#endif
 }
 
 /*void neoAudioAdpcmaDecode(u16* restrict pDst, const u8* restrict pSrc,
@@ -233,7 +521,7 @@ static void* neoAudioStream(const u32 addr, s32* length)
 	if(entry == ADPCM_INVALID_ENTRY) {
 		//replace LRU cache entry
 		entry = g_adpcmEntry[LRU_HEAD].next;
-		ASSERT(entry < ADPCM_CACHE_COUNT);
+		ASSERT(entry < g_adpcmCacheCount);
 		//mark previous entry as invalid
 		ASSERT(g_adpcmEntry[entry].index < ADPCM_ENTRY_COUNT);
 		g_adpcmTable[g_adpcmEntry[entry].index] = ADPCM_INVALID_ENTRY;
@@ -247,7 +535,7 @@ static void* neoAudioStream(const u32 addr, s32* length)
 			entryIndex * ADPCM_ENTRY_SIZE, //rom offset
 			ADPCM_ENTRY_SIZE); //size to read
 	}
-	ASSERT(entry < ADPCM_CACHE_COUNT);
+	ASSERT(entry < g_adpcmCacheCount);
 
 	//flag entry as recently used
 	markEntryAsUsed(entry);
@@ -675,7 +963,13 @@ void neoAudioStreamProcess()
 		return;
 	}
 
-	for(ch = 0; ch < 7; ch++) {
+#if NEO_ENABLE_LPCM_SIDECAR
+	const u32 chCount = NEOIPC->lpcmActive ? 6u : 7u;
+#else
+	const u32 chCount = 7u;
+#endif
+
+	for(ch = 0; ch < chCount; ch++) {
 		adpcmQueuePos7[ch] = NEOIPC->adpcmQueuePos7[ch];
 		adpcmQueuePos9[ch] = NEOIPC->adpcmQueuePos9[ch];
 		ASSERT(adpcmQueuePos7[ch] >= 0);
@@ -690,7 +984,7 @@ void neoAudioStreamProcess()
 
 		//gracefully handle skips
 		while((s16)(arm7StreamCount - g_audioFrame) >= NEO_ADPCMA_BUFFER_SLOTS) {
-			for(ch = 0; ch < 7; ch++) {
+			for(ch = 0; ch < chCount; ch++) {
 				adpcmQueuePos9[ch] =
 					neoAudioSkipCommands(ch, adpcmQueuePos7[ch], adpcmQueuePos9[ch]);
 			}
@@ -702,7 +996,7 @@ void neoAudioStreamProcess()
 		}
 		//catch up all queued audio frames into the 8-slot ring buffer without dropping music samples
 		while(g_audioFrame != arm7StreamCount) {
-			for(ch = 0; ch < 7; ch++) {
+			for(ch = 0; ch < chCount; ch++) {
 				adpcmQueuePos9[ch] =
 					neoAudioProcessChannel(ch, adpcmQueuePos7[ch], adpcmQueuePos9[ch]);
 			}
@@ -712,10 +1006,74 @@ void neoAudioStreamProcess()
 		}
 
 		//update arm9 position
-		for(ch = 0; ch < 7; ch++) {
+		for(ch = 0; ch < chCount; ch++) {
 			NEOIPC->adpcmQueuePos9[ch] = adpcmQueuePos9[ch];
 		}
 
 		profilerPop();
 	}
 }
+
+#if NEO_ENABLE_LPCM_SIDECAR
+void neoAudioStreamLpcmUpdate(u32 sdMissCount)
+{
+	if(!NEOIPC->lpcmActive || s_pcmFd < 0) {
+		return;
+	}
+
+	// 1. Drain Z80 audio commands in order
+	while(NEOIPC->audioCmdTail != NEOIPC->audioCmdHead) {
+		const u8 tail = NEOIPC->audioCmdTail;
+		const u8 cmd  = NEOIPC->audioCmdQueue[tail];
+		NEOIPC->audioCmdTail = (u8)((tail + 1u) & (LPCM_CMD_QUEUE_SIZE - 1u));
+
+		if(cmd == 0x01 || cmd == 0x03 || cmd == 0x07) {
+			lpcmStopTrack();
+		} else if(s_npcmTracks[cmd].dataOffset != 0) {
+			lpcmStartTrack(cmd);
+		}
+	}
+
+	if(!s_trackActive) {
+		return;
+	}
+
+	// 2. Detect half-buffer crossings
+	const u32 playPos = NEOIPC->lpcmPlayPos;
+	const u8  curHalf = (playPos >= LPCM_HALF_SIZE) ? 1u : 0u;
+
+	if(curHalf != s_lastHalf) {
+		s_refillMask |= (u8)(1u << s_lastHalf);
+		s_lastHalf = curHalf;
+
+		if(s_oneShotDraining) {
+			if(s_drainHalvesLeft > 0) {
+				s_drainHalvesLeft--;
+			}
+			if(s_drainHalvesLeft == 0) {
+				lpcmStopTrack();
+				return;
+			}
+		}
+	}
+
+	// 3. Refill inactive half on idle frames (sdMissCount == 0), or force refill
+	//    after sustained SD misses so audio never loops stale PCM data.
+	if(s_refillMask != 0) {
+		if(sdMissCount == 0 || s_refillStallFrames >= LPCM_MAX_REFILL_STALL_FRAMES) {
+			for(u8 h = 0; h < 2; h++) {
+				const u8 bit = (u8)(1u << h);
+				if((s_refillMask & bit) && h != curHalf) {
+					lpcmFillHalf(s_lpcmRingUncached + (h * LPCM_HALF_SIZE));
+					s_refillMask &= (u8)~bit;
+				}
+			}
+			s_refillStallFrames = 0;
+		} else {
+			s_refillStallFrames++;
+		}
+	} else {
+		s_refillStallFrames = 0;
+	}
+}
+#endif

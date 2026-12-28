@@ -1,6 +1,7 @@
 #include "Default.h"
 #include <nds/interrupts.h>
 #include <nds/arm9/input.h>
+#include <nds/system.h>
 #include <fat.h>
 #include <sys/dir.h>
 #include <stdlib.h> //for qsort
@@ -146,6 +147,29 @@ void neoSystemSetClockDivide(u32 clock)
 {
 	g_neo->cpuClockDivide = clock;
 	g_neo->cpuClocksPerScanline = CPU_CLOCKS_PER_SCANLINE;
+}
+
+ENeoHwProfile neoSystemGetHwProfile(void)
+{
+	if(isDSiMode()) {
+		return NEO_HW_DSI_16MB;
+	}
+	if(systemIsSlot2Active()) {
+		return NEO_HW_SLOT2_RAM;
+	}
+	return NEO_HW_DSLITE_4MB;
+}
+
+bool neoSystemAllowLpcmSidecar(void)
+{
+#if NEO_ENABLE_LPCM_SIDECAR
+	// Restrict this revision's LPCM sidecar + 320 KB Sprite Cache2 reclaim
+	// to 4 MB DS/DS Lite without Slot-2 expansion RAM.
+	// Future builds may enable/tune additional profiles after hardware testing.
+	return neoSystemGetHwProfile() == NEO_HW_DSLITE_4MB;
+#else
+	return false;
+#endif
 }
 
 /*typedef void (*TRomFileIterator)(const char* szFileName, void* arg);
@@ -313,6 +337,22 @@ bool neoSystemOpen(const char* szFileName)
 	g_neo->smaRand = 0x2345;
 	NEOIPC->audioCommandPending = 0;
 	NEOIPC->audioResult = 0;
+#if NEO_ENABLE_LPCM_SIDECAR
+	NEOIPC->lpcmActive = 0;
+	NEOIPC->bgmTrack = 0;
+	NEOIPC->bgmPlaying = 0;
+	NEOIPC->bgmLoop = 0;
+	NEOIPC->audioCmdHead = 0;
+	NEOIPC->audioCmdTail = 0;
+	NEOIPC->lpcmCmd = LPCM_CMD_NONE;
+	NEOIPC->lpcmCmdSeq = 0;
+	NEOIPC->lpcmAckSeq = 0;
+	NEOIPC->lpcmBitDepth = 0;
+	NEOIPC->lpcmChannels = 0;
+	NEOIPC->lpcmSampleRate = 0;
+	NEOIPC->lpcmRingAddr = 0;
+	NEOIPC->lpcmPlayPos = 0;
+#endif
 	
 	//sram hack gets around watchdog protection check...values taken from GnGeo
 	//added samsho5 variations
@@ -353,16 +393,23 @@ bool neoSystemOpen(const char* szFileName)
 	neoMemoryInit();
 	neoIOInit();
 	pd4990a_init();
+	// Init audio stream before neoVideoInit() so Sprite Cache2 inherits the
+	// 320 KB reclaimed when LPCM sidecar is active on NEO_HW_DSLITE_4MB.
+	if(NEOIPC->globalAudioEnabled) {
+		NEOIPC->audioStreamCount = 0;
+		neoAudioStreamInit(szFileName);
+	} else {
+#if NEO_ENABLE_LPCM_SIDECAR
+		NEOIPC->lpcmActive = 0;
+#endif
+		//this is the value that needs to be set to bypass Z80 check
+		NEOIPC->audioResult = 1;
+	}
 	neoVideoInit();
 	neoInstallProtection();
 	//neoSystemIrq(INTR_COLDBOOT);
 	if(NEOIPC->globalAudioEnabled) {
-		NEOIPC->audioStreamCount = 0;
-		neoAudioStreamInit();
 		neoIPCSendCommand(NEOARM7_RESET);
-	} else {
-		//this is the value that needs to be set to bypass Z80 check
-		NEOIPC->audioResult = 1;
 	}
 	profilerInit();
 	cpuReset();
@@ -379,6 +426,9 @@ bool neoSystemOpen(const char* szFileName)
 void neoSystemClose()
 {
 	if(g_rom >= 0) {
+#if NEO_ENABLE_LPCM_SIDECAR
+		neoAudioStreamClose();
+#endif
 		profilerClose();
 		systemClose(g_rom);
 		neoResetContext();
@@ -570,6 +620,10 @@ static void neoSystemDoFrame()
 	g_neo->frameCount++;
 	pd4990a_addretrace();
 	neoAudioStreamProcess();
+#if NEO_ENABLE_LPCM_SIDECAR
+	extern volatile u32 g_diagLastSdMisses;
+	neoAudioStreamLpcmUpdate(g_diagLastSdMisses);
+#endif
 
 	g_neo->watchdogCounter++;
 	/*if(g_neo->watchdogCounter > 10) {

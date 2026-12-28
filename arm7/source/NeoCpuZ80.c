@@ -178,9 +178,35 @@ void neoZ80ClearNmi()
 	g_neo7->z80.Z80_IRQ &= ~2;
 }
 
+#if NEO_ENABLE_LPCM_SIDECAR
+static inline void neoPushAudioCmd(u8 cmd)
+{
+	const u8 head = NEOIPC->audioCmdHead;
+	const u8 next = (u8)((head + 1u) & (LPCM_CMD_QUEUE_SIZE - 1u));
+	if(next != NEOIPC->audioCmdTail) {
+		NEOIPC->audioCmdQueue[head] = cmd;
+		NEOIPC->audioCmdHead = next;
+	}
+}
+#endif
+
 void neoZ80Nmi()
 {
 	g_audioCommand = NEOIPC->audioCommand;
+#if NEO_ENABLE_LPCM_SIDECAR
+	if(NEOIPC->lpcmActive) {
+		const u8 cmd = g_audioCommand;
+		// Standard SNK system commands: 0x01 slot reset, 0x03 soft reset, 0x07 stop/mute
+		if(cmd == 0x01 || cmd == 0x03 || cmd == 0x07) {
+			NEOIPC->bgmPlaying = 0;
+			neoPushAudioCmd(cmd);
+		} else if(cmd != 0x00) {
+			NEOIPC->bgmTrack = cmd;
+			NEOIPC->bgmPlaying = 1;
+			neoPushAudioCmd(cmd);
+		}
+	}
+#endif
 	//g_neo7->z80.Z80_NMI = 1;
 	g_neo7->z80.Z80_IRQ |= 2;
 }

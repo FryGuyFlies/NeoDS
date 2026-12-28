@@ -319,6 +319,8 @@ void neoSystemLoadTile(u8* pDst, u32 index);
 void neoSystemSetEnabled(bool enable);
 void* neoSystemVramHAlloc(u32 size);
 void neoSystemSetClockDivide(u32 clock);
+ENeoHwProfile neoSystemGetHwProfile(void);
+bool neoSystemAllowLpcmSidecar(void);
 
 u32 neoSystemGetRomCount();
 const char* neoSystemGetRomName(u32 i);

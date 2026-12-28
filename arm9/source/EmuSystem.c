@@ -23,7 +23,7 @@
 static volatile u32 g_ms;
 static TLinearHeap g_slot2Heap;
 static TLinearHeap g_ramHeap;
-static u8 g_mainRam[1*MB+600*KB] ALIGN(32);
+static u8 g_mainRam[1*MB+640*KB] ALIGN(32);
 
 /*int VRAM_CODE vramCodeTest()
 {
@@ -515,6 +515,69 @@ void systemClose(s32 file)
 	close(file);
 	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
 	neoResetContext();
+}
+
+s32 systemRawOpenRead(const char* szFileName)
+{
+	if(!szFileName) {
+		return -1;
+	}
+	irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
+	int fd = open(szFileName, O_RDONLY);
+	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+	neoResetContext();
+	return fd;
+}
+
+s32 systemRawRead(s32 file, void* pDst, u32 size)
+{
+	if(file < 0 || !pDst) {
+		return -1;
+	}
+	if(size == 0) {
+		return 0;
+	}
+
+	u8* out = (u8*)pDst;
+	u32 total = 0;
+
+	irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
+	while(total < size) {
+		int n = read(file, out + total, size - total);
+		if(n < 0) {
+			irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+			neoResetContext();
+			return (total > 0) ? (s32)total : -1;
+		}
+		if(n == 0) {
+			break; // EOF
+		}
+		total += (u32)n;
+	}
+	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+	neoResetContext();
+	return (s32)total;
+}
+
+void systemRawSeek(s32 file, u32 offset)
+{
+	if(file < 0) {
+		return;
+	}
+	irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
+	lseek(file, (off_t)offset, SEEK_SET);
+	irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+	neoResetContext();
+}
+
+void systemRawClose(s32 file)
+{
+	if(file >= 0) {
+		irqDisable(IRQ_VBLANK | IRQ_VCOUNT);
+		close(file);
+		irqEnable(IRQ_VBLANK | IRQ_VCOUNT);
+		neoResetContext();
+	}
 }
 
 u32 systemFileSize(s32 file)

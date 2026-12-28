@@ -62,6 +62,12 @@ void systemClose(s32 file);
 void systemSeek(s32 file, s32 offset, bool relative);
 u32 systemFileSize(s32 file);
 
+// Uncached, ROM-state-independent read helpers (e.g., for NPCM .pcm sidecar I/O)
+s32  systemRawOpenRead(const char* szFileName);
+s32  systemRawRead(s32 file, void* pDst, u32 size);
+void systemRawSeek(s32 file, u32 offset);
+void systemRawClose(s32 file);
+
 #define systemPanic(msg, ...) systemPanic_d(__FILE__, __LINE__, msg, __VA_ARGS__)
 
 #ifndef NEO_SHIPPING

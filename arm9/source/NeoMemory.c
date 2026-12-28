@@ -285,8 +285,8 @@ void neoMemoryInit()
 		g_cacheOwner = 0;
 	} else {
 		u32 bankCount = 1*MB * g_neo->romBankCount / BANK_CACHE_ENTRY_SIZE;
-		if(!isDSiMode() && bankCount > (512*KB / BANK_CACHE_ENTRY_SIZE)) {
-			bankCount = 512*KB / BANK_CACHE_ENTRY_SIZE;
+		if(!isDSiMode() && bankCount > (384*KB / BANK_CACHE_ENTRY_SIZE)) {
+			bankCount = 384*KB / BANK_CACHE_ENTRY_SIZE;
 		}
 		while(bankCount >= BANK_COUNT_MIN) {
 			if(systemGetRamFree() >= bankCount * (BANK_CACHE_ENTRY_SIZE + sizeof(TCacheOwnerEntry))) {
