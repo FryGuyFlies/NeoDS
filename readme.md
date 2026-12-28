@@ -1,3 +1,6 @@
+> **⚠️ Experimental Branch (`audio-sidecar`):** This fork explores a separate, untested audio sidecar direction for NeoDS and may be heavily modified or reverted entirely. For the upstream codebase, see [DS-Homebrew/NeoDS](https://github.com).
+
+
 NeoDS v0.2.0 by Ben Ingram - Attempted Updates by NightScript
 
 Icon designed by SombrAbsol.
